@@ -10,7 +10,8 @@
 //      the whole matrix and with one that slices it (within fp32 rounding: cuBLAS's kernel can change with the width).
 //   3. --bench: the read's time (weights cold in L2) and the products' time against the bf16 ones.
 //
-//     build/hc8_parity [--bench]
+//     build/hc8_parity [--bench] [--a3b]
+#include "basalt/models/qwen4exp/shape.hpp"
 #include "basalt/models/qwen4exp/kernels/fused_gr.hpp"
 #include "basalt/models/qwen4exp/kernels/gr.hpp"
 #include "basalt/models/qwen4exp/kernels/hc_fused.hpp"
@@ -68,8 +69,16 @@ void expect(bool ok, const char* what) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    const bool bench = argc > 1 && std::string(argv[1]) == "--bench";
-    const int N = 2560, HC = 4, D = N * HC, LR = 320, TM = 8;
+    namespace q4 = basalt::models::qwen4exp;
+    bool bench = false;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--bench") bench = true;
+        else if (arg == "--a3b") q4::active_shape_index_ref() = q4::kA3bShape;
+        else return 2;
+    }
+    const int N = q4::active_shape().embd, HC = 4, D = N * HC, LR = q4::active_shape().lr;
+    constexpr int TM = K::kFusedGrMaxT;
     const float EPS = 1e-6f;
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
@@ -81,7 +90,7 @@ int main(int argc, char** argv) {
     for (auto& x : wd) x = bf16(0.02f * nd(rng));
     for (auto& x : wu) x = bf16(0.05f * nd(rng));
     for (auto& x : wi) x = bf16(0.02f * nd(rng));
-    for (int k = 0; k < 64; ++k) wd[(size_t) (k * 5) * D + k * 101] = bf16(0.6f);   // outliers that set a group's scale
+    for (int k = 0; k < 64 && k * 5 < LR; ++k) wd[(size_t) (k * 5) * D + k * 101] = bf16(0.6f);   // outliers that set a group's scale
 
     uint16_t *dwd, *dwu, *dwi, *dqd, *dqu, *dqi;   // bf16, and the copies dequantized to bf16
     float *dwn, *dbo, *dinj;
@@ -164,6 +173,13 @@ int main(int argc, char** argv) {
                 h0[k] = get(p0[k], n[k]); h1[k] = get(p1[k], n[k]); h2[k] = get(p2[k], n[k]);
                 for (size_t i = 0; i < n[k]; ++i) { e[0][k].add(h0[k][i], h1[k][i]); e[1][k].add(h0[k][i], h2[k][i]); }
             }
+            uint64_t mixed_hash = 14695981039346656037ull;
+            for (float value : h0[0]) {
+                uint32_t bits;
+                std::memcpy(&bits, &value, sizeof bits);
+                mixed_hash = (mixed_hash ^ bits) * 1099511628211ull;
+            }
+            std::printf("mixed hash apply=%d inject=%d %016llx\n", apply, inject, (unsigned long long) mixed_hash);
             (void) dev;
             std::printf("read, 8 tokens, %s, %s:\n", apply ? "pending write" : "no write", inject ? "injection" : "no injection");
             for (int k = 0; k < 5; ++k) {
@@ -215,11 +231,11 @@ int main(int argc, char** argv) {
     if (!big.init(st, 32ll << 20, err) || !small.init(st, 1ll << 20, err)) { std::printf("FAIL: gemm init: %s\n", err.c_str()); return 1; }
     struct Shape { int64_t T, N, K; const void* key; const uint16_t* w; const char* what; };
     const Shape shapes[] = {
-        {512, LR, D, kd, dwd, "hc down 512 x 320 x 10240"},
-        {512, D, LR, ku, dwu, "hc up   512 x 10240 x 320"},
-        {512, HC, D, ki, dwi, "inject  512 x 4 x 10240"},
-        {37, LR, D, kd, dwd, "hc down  37 x 320 x 10240"},
-        {1, D, LR, ku, dwu, "hc up     1 x 10240 x 320"},
+        {512, LR, D, kd, dwd, "hc down"},
+        {512, D, LR, ku, dwu, "hc up"},
+        {512, HC, D, ki, dwi, "inject"},
+        {37, LR, D, kd, dwd, "hc down"},
+        {1, D, LR, ku, dwu, "hc up"},
     };
     std::vector<int8_t> hq;
     std::vector<uint16_t> hs;

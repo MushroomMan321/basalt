@@ -173,9 +173,10 @@ __device__ void hc8_down(const Hc8Gr& p, int blk) {
 __global__ void __launch_bounds__(DOWN_THREADS) hc8_down_kernel(Hc8Gr p) { hc8_down(p, blockIdx.x); }
 
 // one warp per output column d: the hc rows c*n + d, lo staged in shared memory; a lane takes 4-value chunks
+template <int FixedRank>
 __device__ void hc8_up(const Hc8Gr& p, int blk) {
-    __shared__ __align__(16) float slo[MT * MAX_LR];
-    const int lr = p.lr;
+    __shared__ __align__(16) float slo[MT * (FixedRank ? FixedRank : MAX_LR)];
+    const int lr = FixedRank ? FixedRank : p.lr;
     for (int i = threadIdx.x; i < p.T * lr; i += blockDim.x) slo[i] = p.lo[i / lr][i % lr];
     __syncthreads();
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -194,7 +195,7 @@ __device__ void hc8_up(const Hc8Gr& p, int blk) {
             const uint32_t* qr = reinterpret_cast<const uint32_t*>(p.qu + row * lr);
             const uint16_t* sr = p.su + row * p.su_row;
 #pragma unroll
-            for (int j = 0; j < MAX_LR / 128; ++j) {
+            for (int j = 0; j < (FixedRank ? FixedRank : MAX_LR) / 128; ++j) {
                 const int ch = lane + 32 * j;
                 if (ch < nch) {
                     const uint32_t w = qr[ch];
@@ -238,7 +239,8 @@ __device__ void hc8_up(const Hc8Gr& p, int blk) {
         }
     }
 }
-__global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up(p, blockIdx.x); }
+template <int FixedRank>
+__global__ void __launch_bounds__(UP_THREADS) hc8_up_kernel(Hc8Gr p) { hc8_up<FixedRank>(p, blockIdx.x); }
 
 }  // namespace
 
@@ -283,7 +285,9 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     cudaStream_t st = (cudaStream_t) stream;
     hc8_norm_kernel<<<dim3((unsigned) hc, (unsigned) n_tok), 256, 0, st>>>(p);
     hc8_down_kernel<<<(unsigned) ((p.lr + p.ninj + DOWN_ROWS - 1) / DOWN_ROWS), DOWN_THREADS, 0, st>>>(p);
-    hc8_up_kernel<<<(unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32)), UP_THREADS, 0, st>>>(p);
+    const unsigned up_blocks = (unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32));
+    if (p.lr == 256) hc8_up_kernel<256><<<up_blocks, UP_THREADS, 0, st>>>(p);
+    else hc8_up_kernel<0><<<up_blocks, UP_THREADS, 0, st>>>(p);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "hc8_gr_read: %s", cudaGetErrorString(e));
