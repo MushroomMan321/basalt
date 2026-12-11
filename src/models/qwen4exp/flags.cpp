@@ -4,6 +4,7 @@
 #include "basalt/core/diag.hpp"
 #include "basalt/log.hpp"
 #include "basalt/model/flags.hpp"
+#include "basalt/model/loop/flags.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/model/route_flags.hpp"
 #include "basalt/models/qwen4exp/decode/lora.hpp"
@@ -115,6 +116,7 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
         }
         o.lora_adapters.push_back(std::move(spec));
     }
+    else if (model::loop::parse_loop_flag(a, args, o.loop, code)) {}
     else if (a == "--control-vector-layer-range") {
         o.cvec_first = std::atoi(args.next("--control-vector-layer-range"));
         o.cvec_last = std::atoi(args.next("--control-vector-layer-range"));
