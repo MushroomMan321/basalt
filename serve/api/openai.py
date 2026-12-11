@@ -51,7 +51,9 @@ def checked_stream_options(req: dict) -> bool:
 
 def finish_reason(finish: str) -> str:
     """`finish` (Service.run's done reason) as an OpenAI `finish_reason`: "length" is the token cap or the context
-    room, and a stop, a cancel, an engine error and a client that left all read "stop", the only word OpenAI has."""
+    room, "content_filter" is a LoopCD hard stop, and other stops read "stop"."""
+    if finish == "content_filter":
+        return "content_filter"
     return "length" if finish == "length" else "stop"
 
 
