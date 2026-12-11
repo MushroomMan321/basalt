@@ -119,10 +119,10 @@ int main() {
         loop.loop.adapter = "adapter.safetensors";
         loop.loop.passes = 3;
         check(!q->finish_flags(loop) && loop.batch == 1 &&
-                  !models::qwen4exp::cli::validate_generation_options(loop, false),
+                  !models::qwen4exp::cli::validate_generation_options(loop, false, 0),
               "looped serving accepts the implicit single slot");
         loop.batch = 2;
-        check(!models::qwen4exp::cli::validate_generation_options(loop, false), "looped serving takes parallel slots");
+        check(!models::qwen4exp::cli::validate_generation_options(loop, false, 0), "looped serving takes parallel slots");
 #endif
         check(lossy_of(*q, {}).empty(), "qwen4exp with no flag is not lossy");
         const auto one = lossy_of(*q, {"--route-tail-skip", "7"});
