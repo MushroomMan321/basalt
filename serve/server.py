@@ -39,6 +39,7 @@ from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.process import ProcessEngine  # noqa: E402
 from serve.engine.vision import (EngineVision, Vision, check_gpu, child_env, engine_args, flag_refused, gpu_card_name,  # noqa: E402
                                  VIDEO_MAX_TOKENS, gpu_text, gpus_in_play, model_plan, vision_card, vision_env, vision_item)
+from serve.loopcd import LoopCDConfig  # noqa: E402
 from serve.models import dialect_for  # noqa: E402
 from serve.handler import Server, serve  # noqa: E402
 from serve.security import (LOOPBACK_NAMES, allowed_hosts_of, api_key_from_file, api_key_of,  # noqa: E402
@@ -393,6 +394,17 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
     svc.thinking_loop_tokens = a.thinking_loop_tokens
+    svc.loopcd = LoopCDConfig(
+        mode=a.loopcd_mode,
+        short_min_run=a.loopcd_short_run,
+        long_min_repeat=a.loopcd_long_repeat,
+        ngram_min_repeats=a.loopcd_ngram_repeats,
+        ngram_warm_in_tokens=a.loopcd_warm_in,
+        max_reflects=a.loopcd_max_reflects,
+        reflect_budget_tokens=a.loopcd_reflect_budget,
+        answer_repeat_penalty=a.loopcd_answer_repeat_penalty,
+        telemetry=a.loopcd_telemetry,
+    ).validate()
     svc.force_call_on_reopen = a.force_call_on_reopen
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]

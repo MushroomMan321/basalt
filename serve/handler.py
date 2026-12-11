@@ -1283,13 +1283,21 @@ def make_handler(target: Service | Router):
             the reply holds the completion alone, or the prompt, the completion and the suffix with `echo`.
             `stop` strings end the completion and are left out of it."""
             prompt = req.get("prompt")
-            if isinstance(prompt, list):
+            raw_ids = req.get("return_token_ids") is True
+            if raw_ids:
+                if not isinstance(prompt, list) or not prompt or not all(
+                    type(t) is int and 0 <= t < 248320 for t in prompt
+                ):
+                    raise ValueError("Qwen4 trace capture requires a nonempty prompt token array")
+                if any(req.get(k) for k in ("echo", "suffix", "stop", "stream", "grammar", "grammar_schema", "logit_bias")):
+                    raise ValueError("trace capture requires an unmodified, nonstreaming completion")
+            elif isinstance(prompt, list):
                 if not all(isinstance(x, str) for x in prompt):
                     raise ValueError("prompt: a string or a list of strings (one completion; a list of one is taken)")
                 if len(prompt) != 1:
                     raise ValueError("prompt: a list names exactly one prompt (n is not supported)")
                 prompt = prompt[0]
-            if not isinstance(prompt, str):
+            if not raw_ids and not isinstance(prompt, str):
                 raise ValueError("prompt: a string or a list of strings")
             checked_n(req)                                # and an n other than 1, as in _openai
             suffix = req.get("suffix")
@@ -1315,9 +1323,15 @@ def make_handler(target: Service | Router):
             unset = max_new <= 0
             if unset:
                 max_new = max(0, ctx - CTX_SLACK) if ctx else 4096
-            prompt_text = PromptText(self.svc.tok, prompt + suffix if suffix else prompt, (), tail=suffix or "",
-                                     clip=unset or self.svc.fit_max_tokens)
-            prompt_text.max_new = max_new
+            if raw_ids:
+                if unset or (ctx and len(prompt) + max_new + CTX_SLACK > ctx):
+                    raise ValueError("trace request requires a positive max_tokens fitting the context")
+                prompt_text = prompt
+                sampling["_return_raw_ids"] = True
+            else:
+                prompt_text = PromptText(self.svc.tok, prompt + suffix if suffix else prompt, (), tail=suffix or "",
+                                         clip=unset or self.svc.fit_max_tokens)
+                prompt_text.max_new = max_new
             cancel = self._client_cancel()
             stream = bool(req.get("stream"))
 
@@ -1354,6 +1368,8 @@ def make_handler(target: Service | Router):
                                     "stop_reason": stop_hit}],
                        "usage": {"prompt_tokens": d["prompt_tokens"], "completion_tokens": d["completion_tokens"],
                                  "total_tokens": d["prompt_tokens"] + d["completion_tokens"]}}
+                if raw_ids:
+                    out["basalt"] = {"token_ids": d["token_ids"]}
                 return self._json(200, out)
             self._sse()
             head = prompt if echo else ""                  # with echo the prompt leads the stream and the suffix closes it

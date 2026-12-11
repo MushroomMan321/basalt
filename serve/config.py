@@ -13,6 +13,7 @@ from pathlib import Path
 from serve import ROOT
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
+from serve.loopcd import VALID_MODES as LOOPCD_MODES
 from serve.util.console import tagged
 from serve.util.parallel import parallel_map
 
@@ -25,7 +26,9 @@ ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
     "gpu", "gpu-mode", "gpu-share", "vision", "parallel", "max-running", "kv-pool", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
-    "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
+    "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens",
+    "loopcd-mode", "loopcd-short-run", "loopcd-long-repeat", "loopcd-ngram-repeats", "loopcd-warm-in",
+    "loopcd-max-reflects", "loopcd-reflect-budget", "loopcd-answer-repeat-penalty", "loopcd-telemetry"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
 
 
@@ -751,6 +754,24 @@ def build_parser() -> argparse.ArgumentParser:
                     help="output tokens kept for closing the thinking and the answer: auto (a quarter of the cap, at "
                          "least 512, at most half) or a whole number of tokens (0 = none); an explicit request budget "
                          "of 0 opts out")
+    ap.add_argument("--loopcd-mode", choices=LOOPCD_MODES, default="off",
+                    help="inference-time reasoning loop detector/breaker (default: off; no LoRA required)")
+    ap.add_argument("--loopcd-short-run", type=int, default=128, metavar="N",
+                    help="tokens in exact short-period cycle (p=1..8) before triggering LoopCD (default: 128)")
+    ap.add_argument("--loopcd-long-repeat", type=int, default=384, metavar="N",
+                    help="minimum repeated passage length for exact long-cycle detector (default: 384)")
+    ap.add_argument("--loopcd-ngram-repeats", type=int, default=4, metavar="N",
+                    help="minimum 6-gram repeats after warm-in before quasi-periodic detector triggers (default: 4)")
+    ap.add_argument("--loopcd-warm-in", type=int, default=512, metavar="N",
+                    help="reasoning tokens before 6-gram and line-loop detectors arm (default: 512)")
+    ap.add_argument("--loopcd-max-reflects", type=int, default=1, metavar="N",
+                    help="max reflection pivots before falling back to wrap in reflect mode (default: 1)")
+    ap.add_argument("--loopcd-reflect-budget", type=int, default=2048, metavar="N",
+                    help="max reasoning tokens allowed after reflection pivot before wrap (default: 2048)")
+    ap.add_argument("--loopcd-answer-repeat-penalty", type=float, default=1.0, metavar="R",
+                    help="optional repetition penalty applied after thinking closes (default: 1.0)")
+    ap.add_argument("--loopcd-telemetry", action="store_true", default=False,
+                    help="log LoopCD triggers and attach structured events to response timings")
     ap.add_argument("--totals-file", default="", metavar="PATH",
                     help="file for persistent token counts (default: <config>.totals.json next to the config, and with several "
                          "models <config>.totals.<model>.json, the name lowercased with spaces dropped; "

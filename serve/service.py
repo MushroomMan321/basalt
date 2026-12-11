@@ -31,6 +31,7 @@ from serve.api.grammar import grammar_spec, unenforced
 from serve.config import more_samplers_on
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
 from serve.config import GRAMMAR_DEFAULT
+from serve.loopcd import LoopCDConfig, LoopCDDetector
 from serve.monitor import Monitor
 
 
@@ -228,6 +229,7 @@ class Service:
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
+        self.loopcd = LoopCDConfig()
         self.force_call_on_reopen = False                # tools offered, no call or answer yet, and the model opens a second thinking block: close it and force a call
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self._stop_ids = None
@@ -1749,6 +1751,8 @@ class Service:
                     quoted, quoted_n, marker = False, 0, ""   # the answer ended inside a quote: its marker is text
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
+                    loopcd_cfg = getattr(self, "loopcd", None) or LoopCDConfig()
+                    loopcd = LoopCDDetector(loopcd_cfg) if loopcd_cfg.mode != "off" else None
                     reply_at = None                     # the prompt's token count where this reply's own tokens begin (once a pass continues it)
                     for ev in opening:
                         yield "event", ev
@@ -1784,6 +1788,9 @@ class Service:
                         drained = False                 # the pass ran to the engine's DONE
                         resumed = False                 # stopped for answer now, but not at a point to close: go on
                         ended_thinking = False          # the turn ended inside the thinking
+                        reflect = False                 # LoopCD injected reflection pivot
+                        loopcd_soft = False             # LoopCD deferred intervention to clean window boundary
+                        loopcd_action = None            # pending LoopCD action ('wrap' or 'reflect')
                         opens = False                   # the thinking is over: write the forced call's opening
                         try:
                             # a held-back tool argument can leave the stream silent for long: ping after a quiet spell
@@ -1887,7 +1894,38 @@ class Service:
                                 if stops is not None and stops.hit is not None:
                                     finish = "stop"         # gen.close() below STOPs the engine
                                     break
-                                if (self.thinking_loop_tokens and run_n >= self.thinking_loop_tokens
+                                if loopcd is not None and parser.state == "reasoning" and not loopcd_soft:
+                                    rem_b = (budget - thought) if budget else (max_new - n)
+                                    lev = loopcd.push(int(t), piece=piece, remaining_thinking_budget=rem_b)
+                                    if lev is not None:
+                                        if loopcd_cfg.telemetry:
+                                            print(f"[server] loopcd: {lev.detector} action={lev.action} "
+                                                  f"tok={lev.at_reasoning_token} ({lev.detail})", flush=True)
+                                        if lev.action == "stop":
+                                            finish = "content_filter"
+                                            break
+                                        if lev.action in ("wrap", "reflect"):
+                                            if soft is not None and not capped and max_new - n >= 2 * WRAP_SOFT_MAX:
+                                                soft.set()
+                                                loopcd_soft = True
+                                                loopcd_action = lev.action
+                                            elif not parser.buf and not detok.pending():
+                                                if lev.action == "reflect":
+                                                    reflect = True
+                                                else:
+                                                    wrap = looped = True
+                                                break
+                                            else:
+                                                loopcd_soft = True
+                                                loopcd_action = lev.action
+                                elif loopcd_soft and not (soft is not None and soft.is_set()) \
+                                        and parser.state == "reasoning" and not parser.buf and not detok.pending():
+                                    if loopcd_action == "reflect":
+                                        reflect = True
+                                    else:
+                                        wrap = looped = True
+                                    break
+                                if (loopcd is None and self.thinking_loop_tokens and run_n >= self.thinking_loop_tokens
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
                                     break
@@ -1999,11 +2037,16 @@ class Service:
                                 resumed = True
                         if drained and soft is not None and soft.is_set() and n < max_new and not cancel.is_set():
                             if parser.state == "reasoning" and not parser.buf and not detok.pending():
-                                wrap = True
-                                asked = not over
+                                if loopcd_soft and loopcd_action == "reflect":
+                                    reflect = True
+                                elif loopcd_soft:
+                                    wrap = looped = True
+                                else:
+                                    wrap = True
+                                    asked = not over
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
-                        if not (wrap or opens or ended_thinking or resumed or quoted) or cancel.is_set():
+                        if finish == "content_filter" or not (wrap or reflect or opens or ended_thinking or resumed or quoted) or cancel.is_set():
                             break
                         # budget reached or turn ended in thinking: close it and continue; the next prompt extends this
                         # one, so the engine keeps its prefix
@@ -2023,6 +2066,27 @@ class Service:
                                 finish = "stop"
                                 break
                             print("[server] the model ended while thinking, closing it for an answer", flush=True)
+                        elif reflect:
+                            extra = self.tok.encode(loopcd_cfg.reflect_text, parse_special=True)
+                            if max_new - n - len(extra) < 1:
+                                budget = None
+                                close_ids = self.tok.encode(self.dialect.reasoning_close, parse_special=True)
+                                if self.dialect.thinks_in_blocks and force:
+                                    close_n = len(close_ids)
+                                    extra = close_ids + self.tok.encode(force, parse_special=True)
+                                else:
+                                    extra = self.tok.encode(self.dialect.reasoning_close + (force or self.dialect.answer_lead),
+                                                            parse_special=True)
+                                force = None
+                                wrap = looped = True
+                                reflect = False
+                                if max_new - n - len(extra) < 1:
+                                    break
+                            else:
+                                thought += len(extra)
+                                loopcd.reset_after_reflect()
+                                print(f"[server] loopcd: injected reflection pivot (#{loopcd.reflect_count}) "
+                                      f"after {thinking_n} reasoning tokens", flush=True)
                         elif wrap:
                             budget = None
                             close = self.dialect.reasoning_close if looped or asked else \
@@ -2095,6 +2159,9 @@ class Service:
                                     for tid in ban_ids:
                                         bias[tid] = -100.0
                                     sampling = {**sampling, BIAS_KEY: bias}
+                        if (ended_thinking or wrap) and loopcd_cfg.answer_repeat_penalty > 1.0:
+                            cur_rp = float((sampling or {}).get("repetition_penalty") or 1.0)
+                            sampling = {**(sampling or {}), "repetition_penalty": max(cur_rp, loopcd_cfg.answer_repeat_penalty)}
                         if live is not None:
                             live.state = "thinking" if (
                                 parser.state == "reasoning"
@@ -2224,6 +2291,14 @@ class Service:
         if stops is not None and stops.hit is None and stops.held:
             yield "event", Event("content", stops.flush())     # the held tail was not a stop string
         # prompt_tokens: the engine's count, now known; a text prompt's length before the engine reads it is an estimate
+        if loopcd is not None and (loopcd.events or loopcd_cfg.telemetry):
+            loopcd_info = {
+                "mode": loopcd_cfg.mode,
+                "triggered": bool(loopcd.events),
+                "reflect_count": loopcd.reflect_count,
+                "events": [ev.to_dict() for ev in loopcd.events],
+            }
+            timings = {**(timings or {}), "loopcd": loopcd_info}
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "reasoning_tokens": thinking_n, "prompt_tokens": len(ids)}
         if stops is not None and stops.hit is not None:
@@ -2339,6 +2414,8 @@ class Service:
                                     last_out = time.monotonic()
                                     yield "ping", None
                                     continue
+                                if raw_ids is not None:
+                                    raw_ids.append(int(t))
                                 if t in self.stop_ids:                 # the end token is not part of the reply
                                     finish = "stop"
                                     break
@@ -2478,6 +2555,8 @@ class Service:
             yield "piece", stops.flush()                # the held tail was not a stop string
         done = {"finish": finish, "completion_tokens": n, "reused": (timings or {}).get("cache_n", 0),
                 "timings": timings, "prompt_tokens": len(ids)}
+        if raw_ids is not None:
+            done["token_ids"] = raw_ids
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
         yield "done", done
