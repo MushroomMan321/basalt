@@ -1,14 +1,23 @@
+#include "basalt/core/diag.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "context.hpp"
 
+#include <algorithm>
+
 namespace basalt::models::qwen4exp::generate {
 
 int64_t loop_late_bytes(const Options& o, const basalt::core::ModelGeometry& g, const basalt::model::loop::Config& c, int rank,
                         bool one_card) {
-    const int64_t T = basalt::models::qwen4exp::window_rows(o);   // the verifier's rows, a batch window's with slots
+    int ver_t = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
+    const bool df2_maybe = o.spec >= 2 && (o.df2_nvfp4() || o.drafter.empty());
+    if (df2_maybe && o.batch > 0) {
+        const int df2_t = (int) basalt::core::exp_flag("df2_max_t", 40.0);
+        ver_t = std::clamp(df2_t, ver_t, basalt::kernels::kVerifyMaxT);
+    }
+    const int64_t T = ver_t;   // the verifier's rows, matching serve/verify.cpp
     const int64_t nG = basalt::core::loop_extra_gdn(g, c, 0, g.n_layers);
     const int64_t nQ = basalt::core::loop_extra_qsa(g, c, 0, g.n_layers);
     int64_t b = T * (2 * nG * g.ssm_conv_channels + 2 * nG * g.ssm_v_heads + nQ * g.idx_key_dim +

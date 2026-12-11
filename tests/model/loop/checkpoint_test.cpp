@@ -310,9 +310,12 @@ void test_loop_cd_overrides() {
         "\"loop_cd_ref\":\"first\",\"loop_cd_rms_match\":true,\"loop_cd_rms_mode\":\"per_stream\","
         "\"s_hat_mode\":\"rms_match\",\"mixer_source\":\"core_exit\",\"mixer_layers\":[3]}}";
     const std::string p_json_cd = d.single("json_cd", tensors(), "F32", meta_json_cd);
-    lp::Checkpoint json_def;
-    check(lp::read_checkpoint(p_json_cd, 3, spec(), json_def, err) && !json_def.cfg.cd_on() &&
-              json_def.cfg.cd_omega == 0.0f && json_def.cfg.identity == base.cfg.identity,
+    lp::Checkpoint json_def, json_ovr, json_on;
+    check(lp::read_checkpoint(p_json_cd, 3, spec(), json_def, err) &&
+              lp::read_checkpoint(p_json_cd, 3, spec(), json_ovr, err, 0.0f, true, "") &&
+              lp::read_checkpoint(p_json_cd, 3, spec(), json_on, err, 0.15f, true, "first") &&
+              !json_def.cfg.cd_on() && json_def.cfg.cd_omega == 0.0f &&
+              json_def.cfg.identity == json_ovr.cfg.identity && json_def.cfg.identity != json_on.cfg.identity,
           "strict default --loop-cd-omega=0 ignores nonzero checkpoint loop_cd_omega");
 
     lp::ModelSpec nocoda = spec();
