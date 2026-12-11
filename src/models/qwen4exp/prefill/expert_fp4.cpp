@@ -29,8 +29,8 @@ bool Prefill::Run::Chunk::Experts::fp4_fused() {
         basalt::core::exp_flag("prefill_fp4_batch256", basalt::core::exp_flag("prefill_p1", 0.0)) != 0.0;
     const int max_batch = p1_batch256 ? fp4::kMaxBatch : 128;
     const size_t per = (size_t) std::min<int>(max_batch, std::max(1, m.ring / 3));
-    size_t k = seq_start[(size_t) l];
-    const size_t kend = seq_start[(size_t) l + 1];
+    size_t k = seq_start[step_i];
+    const size_t kend = seq_start[step_i + 1];
     for (int32_t e = 0; e < E;) {
         fp4::Batch b;
         const int32_t e0 = e;
