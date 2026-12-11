@@ -28,6 +28,7 @@ using namespace detail;
 
 bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
     // ======================= QSA =======================
+    const int64_t qsa_index = cur->qsa_slot;
     const core::QsaState& st = ss.qsa_states[qsa_index];
     const core::WeightRef *wq = need(v, "attn_q.weight", err), *wk = need(v, "attn_k.weight", err),
                           *wv = need(v, "attn_v.weight", err), *wo = need(v, "attn_output.weight", err),
@@ -37,9 +38,14 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
                           *wiqn = need(v, "indexer.q_norm.weight", err),
                           *wikn = need(v, "indexer.k_norm.weight", err);
     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
+    if (!no_lora(core::kLoopO)) return false;
     if (!dense_proj(m.gemm, v, m.mixed_h, T,
                     {{"attn_k.weight", wk, m.Kc}, {"attn_v.weight", wv, m.Vc}, {"attn_q.weight", wq, m.Qf}},
                     err, i8::Epilogue::Store))
+        return false;
+    if (!lora(core::kLoopK, m.mixed, N, m.Kc, g.n_head_kv * g.head_dim) ||
+        !lora(core::kLoopV, m.mixed, N, m.Vc, g.n_head_kv * g.head_dim) ||
+        !lora(core::kLoopQ, m.mixed, N, m.Qf, g.n_head * 2 * g.head_dim))
         return false;
     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
@@ -204,7 +210,6 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
         if (!dense_proj(m.gemm, v, m.attn_h, T, {{"attn_output.weight", wo, m.bo}}, err, i8::Epilogue::Store))
             return false;
     }
-    ++qsa_index;
     return true;
 }
 

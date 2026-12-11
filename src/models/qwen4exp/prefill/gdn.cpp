@@ -18,13 +18,14 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
                           *wsa = need(v, "ssm_a", err);
     if (!wqkv || !wg || !wo || !wa || !wb || !wc || !wnm || !wdt || !wsa) return false;
     const core::GdnStateLayout layout(g);
-    float* packed = ss.gdn_state + (size_t) (gdn_index - ss.gdn_ord0) * layout.layer_words();
+    float* packed = ss.gdn_state + (size_t) (cur->gdn_slot - ss.gdn_ord0) * layout.layer_words();
     float* conv = packed + layout.state_data_words();
     float* state = layout.is_scaled() ? m.gdn_bridge : packed;
     const bool bf16_gdn = prefill_bf16_gdn_on();
     const bool bf16_hc = prefill_bf16_hc_on();
     const basalt::kernels::GdnGate act = g.gdn_gate_silu ? basalt::kernels::GdnGate::Silu : basalt::kernels::GdnGate::Sigmoid;
     if (bf16_gdn) {
+        if (!no_lora(core::kLoopQkv) || !no_lora(core::kLoopZ)) return false;
         if (!dense_proj(m.gemm, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv16}, {"attn_gate.weight", wg, m.z16}},
                         err, i8::Epilogue::StoreBF16))
             return false;
@@ -32,15 +33,18 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         if (!dense_proj(m.gemm, v, m.mixed_h, T, {{"attn_qkv.weight", wqkv, m.qkv}, {"attn_gate.weight", wg, m.z}},
                         err, i8::Epilogue::Store))
             return false;
+        if (!lora(core::kLoopQkv, m.mixed, N, m.qkv, C) || !lora(core::kLoopZ, m.mixed, N, m.z, ZV)) return false;
     }
     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
+    if (!lora(core::kLoopA, m.mixed, N, m.ab, 2 * HV) || !lora(core::kLoopB, m.mixed, N, m.ab + HV, 2 * HV)) return false;
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
     if (!bf16_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, m.cs, (int) HV);
     if (layout.dtype == kernels::GdnStateDtype::Fp16Scaled) kernels::gdn_state_unpack_fp16s(packed, state, (int) HV, m.cs);
     else if (layout.dtype == kernels::GdnStateDtype::Fp8Scaled) kernels::gdn_state_unpack_fp8s(packed, state, (int) HV, m.cs);
     const auto bo_epi = bf16_hc ? i8::Epilogue::StoreBF16 : i8::Epilogue::Store;
     void* bo_dst = bf16_hc ? (void*) m.bo16 : (void*) m.bo;
+    if ((bf16_gdn || bf16_hc) && !no_lora(core::kLoopOut)) return false;
     if (bf16_gdn) {
         const bool direct_i8 = prefill_w8a8_on() && wo->native_data != nullptr &&
                                kernels::dequant_i8_supported(wo->native_type) &&
@@ -70,8 +74,8 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
         if (layout.dtype == kernels::GdnStateDtype::Fp16Scaled) kernels::gdn_state_pack_fp16s(state, packed, (int) HV, m.cs);
         else if (layout.dtype == kernels::GdnStateDtype::Fp8Scaled) kernels::gdn_state_pack_fp8s(state, packed, (int) HV, m.cs);
         if (!dense_proj(m.gemm, v, m.y_h, T, {{"ssm_out.weight", wo, bo_dst}}, err, bo_epi)) return false;
+        if (!bf16_hc && !lora(core::kLoopOut, m.y, ZV, m.bo, N)) return false;
     }
-    ++gdn_index;
     return true;
 }
 

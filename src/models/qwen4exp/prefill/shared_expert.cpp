@@ -10,8 +10,10 @@ using namespace detail;
 
 bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::WeightRef* wgi, const core::WeightRef* wsg,
                                               const core::WeightRef* wsu, const core::WeightRef* wsd) {
-    // the shared expert and its scalar gate
+    // the shared expert and its scalar gate; BF16 / FP16 product rows take no LoRA here
+    if (!no_lora(core::kLoopShDown)) return false;
     if (prefill_bf16_hc_on()) {
+        if (!no_lora(core::kLoopShGate) || !no_lora(core::kLoopShUp)) return false;
         if (!dense_proj(m.gemm, v, m.mixed_h, T,
                         {{"ffn_gate_shexp.weight", wsg, m.sgate16}, {"ffn_up_shexp.weight", wsu, m.sup16}},
                         err, i8::Epilogue::StoreBF16))
@@ -34,6 +36,9 @@ bool Prefill::Run::Chunk::shared_expert(const core::LayerView& v, const core::We
         if (!dense_proj(m.gemm, v, m.mixed_h, T,
                         {{"ffn_gate_shexp.weight", wsg, m.sgate}, {"ffn_up_shexp.weight", wsu, m.sup}},
                         err, i8::Epilogue::Store))
+            return false;
+        if (!lora(core::kLoopShGate, m.mixed, N, m.sgate, SFF) ||
+            !lora(core::kLoopShUp, m.mixed, N, m.sup, SFF))
             return false;
         swiglu_pair(m.sgate, m.sup, m.sh_h, T, m.cs);
         if (!dense_proj(m.gemm, v, m.sh_h, T, {{"ffn_down_shexp.weight", wsd, m.shared}},

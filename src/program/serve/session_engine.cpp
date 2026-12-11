@@ -70,6 +70,7 @@ public:
             if (const std::string rope = basalt::model::rope_flag_words(o.rope); !rope.empty()) text += " " + rope;
             if (const auto format = model_.desc().running_state_format; format != 0)
                 text += " running state " + std::to_string(format);
+            if (model_.desc().state_identity != 0) text += " state " + std::to_string(model_.desc().state_identity);
             const uint64_t identity = basalt::core::conversation_store_hash_file(
                 o.model, basalt::core::conversation_store_hash(text.data(), text.size(), 1));
             std::string de;

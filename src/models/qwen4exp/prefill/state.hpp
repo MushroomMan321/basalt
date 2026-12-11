@@ -6,6 +6,7 @@
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/layout.hpp"
+#include "basalt/model/loop/kernels.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/models/qwen4exp/geometry.hpp"
 #include "basalt/models/qwen4exp/kernels/qsa.hpp"
@@ -46,6 +47,10 @@ struct Prefill::Impl {
     float* bo = nullptr;
     uint16_t* bo16 = nullptr;                // BF16 alias of bo
     uint8_t* act_i8 = nullptr;               // W8A8 INT8 activation plane
+    // the looped adapter (loop_hooks.hpp): the kept residuals, the entry/mixer scratch of loop_rows rows, the LoRA scratch
+    float *R_anchor = nullptr, *R_mprev = nullptr, *R_mfirst = nullptr, *lora_tmp = nullptr;
+    basalt::kernels::LoopScratch loop_sc;
+    int64_t loop_rows = 0;
     // GDN
     float* gdn_bridge = nullptr;  // one FP32 recurrent matrix for bulk prefill
     float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;

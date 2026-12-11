@@ -28,7 +28,7 @@ bool Prefill::Run::Chunk::Experts::finish() {
     if (peer_now && !ppc->share->join(m.cs, err)) return false;   // multi-GPU: the peer's rows are in Dm
     if (!(l == 0 && ple_on)) copy_ahead(l + 1);   // layer 1's upload of its PLE rows goes first
     if (prefill_bf16_hc_on()) {
-        bool can_fold = (l + 1 < LE) && !(l + 1 == 1 && ple_on) && !basalt::kernels::cvec().covers(l);
+        bool can_fold = !chunk.cur->materialize && (l + 1 < LE) && !(l + 1 == 1 && ple_on) && !basalt::kernels::cvec().covers(l);
         if (can_fold) {
             const core::LayerView vn(*m.wt, l + 1);
             const core::WeightRef* wnn = vn.get("hc_attn_norm.weight");

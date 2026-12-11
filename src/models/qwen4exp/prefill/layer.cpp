@@ -14,7 +14,13 @@
 namespace basalt::prefill {
 using namespace detail;
 
-bool Prefill::Run::Chunk::layer(int64_t l) {
+bool Prefill::Run::Chunk::layer(size_t step) {
+    step_i = step;
+    cur = &steps[step];
+    const int64_t l = cur->layer;
+    bool lr = false;
+    for (int target = 0; target < core::kLoopTargets; ++target)
+        lr = lr || core::loop_lora(ss.loop, *cur, target) != nullptr;
     core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
     if (owner.on_layer && LB == 0 && owner.next_ == nullptr) owner.on_layer(l, g.n_layers, T, p0);
     core::progress_at("reading the prompt (batched): layer", l, p0);   // a stall names layer and chunk
@@ -29,13 +35,16 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         return wi != nullptr && wn != nullptr && wi->kind == core::WeightKind::Bf16InF32 && wi->data != nullptr &&
                wi->ne0 == D && wi->ne1 == HC && (((uintptr_t) wi->data & 15) == 0) && (((uintptr_t) wn->data & 15) == 0);
     };
+    if (cur->save_anchor && !loop_keep(m.R_anchor)) return false;
+    if (!loop_in()) return false;
     for (int half = 0; half < 2; ++half) {
         // ---- the hyper-connection read of this half
         // the attention half reads only the BF16 and FP16 images of the mixed rows; the block drafter's taps of layer
         // l - 1 are this layer's block input, so at their layer the fp32 rows too
         int tap = -1;
         for (size_t k = 0; half == 0 && k < owner.df_layers_.size() && owner.df_taps_ != nullptr; ++k)
-            if (owner.df_layers_[k] + 1 == l) tap = (int) k;
+            if (owner.df_layers_[k] + 1 == l && (!core::loop_runs(ss.loop, LB, LE) ||
+                (step > 0 && steps[step - 1].layer == owner.df_layers_[k] && steps[step - 1].final))) tap = (int) k;
         if (hc_ready) {
             hc_ready = false;
             normed = false;
@@ -73,10 +82,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             }
             if (bf16_hc) {
                 up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.Rb, m.grs, (const float*) wn->data,
-                       half == 0 && tap < 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+                       half == 0 && tap < 0 && !lr ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
             } else {
                 up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
-                       half == 0 && tap < 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+                       half == 0 && tap < 0 && !lr ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
             }
             if (!use_hcread) {
                 if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
@@ -100,10 +109,10 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         }
         // ---- the hyper-connection write of this half; fused with the next half's norm when nothing else
         // touches R in between (not the stage's last half, not before the PLE block of layer 1, not under a
-        // control vector)
-        const int64_t nl = half == 0 ? l : l + 1;
+        // control vector, not where the looped adapter keeps or rewrites R)
+        const int64_t nl = half == 0 ? l : step + 1 < steps.size() ? steps[step + 1].layer : LE;
         const bool fuse = nl < LE && !(half == 1 && nl == 1 && ple_on) &&
-                          !(half == 1 && basalt::kernels::cvec().covers(l));
+                          !(half == 1 && basalt::kernels::cvec().covers(l)) && !(half == 1 && cur->materialize);
         if (bf16_hc) {
             if (have_cb) {
                 // Folded MoE combine will execute in next layer's half == 0 hc_read.
@@ -140,7 +149,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             static const bool l2_strip = basalt::core::exp_flag("prefill_l2_strip", 0.0) != 0.0;
             constexpr int64_t kL2StripTc = 128;
             bool did_strip = false;
-            if (l2_strip && wnn && T > kL2StripTc) {
+            if (!core::loop_runs(ss.loop, LB, LE) && l2_strip && wnn && T > kL2StripTc) {
                 const int nh = half ^ 1;
                 const core::LayerView vn(*m.wt, nl);
                 const char* npre = nh == 0 ? "hc_attn_" : "hc_ffn_";
@@ -207,6 +216,7 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
             if (half == 1 && basalt::kernels::cvec().covers(l))   // --control-vector-scaled
                 basalt::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
         }
+        if (half == 1 && !loop_out()) return false;
     }
     return true;
 }
