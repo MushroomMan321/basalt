@@ -454,11 +454,10 @@ bool Verifier::WindowRecorder::pre(size_t k) {
         {
         try {
             PdlScope psh(false);   // the side chain's kernels follow each other
-            if (sh_read)
-            if (sh_read)
+            if (sh_read) {
                 shared_expert_multi_rows(n, nsw, v_.sh_gate_, v_.sh_up_, v_.shared_, N, g.n_ff, sh_stream,
                                          sh_fork ? v_.sh_hi2_ : nullptr, sh_fork ? v_.ev_sh2_ : nullptr);
-            else {
+            } else {
                 const LoopSharedLora sl{loop_lora(v_.lp_, *cur, kLoopShGate), loop_lora(v_.lp_, *cur, kLoopShUp),
                                         loop_lora(v_.lp_, *cur, kLoopShDown), lora_tmp(kLoopShGate)};
                 shared_expert_multi(n, xm, nsw, (const uint16_t*) wgi->data, v_.sh_gate_,
