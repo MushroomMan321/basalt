@@ -211,6 +211,7 @@ Flow Request::complete() {
             BSlot& sb = runtime_.bs[(size_t) slot_b];
             auto sfx = std::move(sb.sfx);
             sb = BSlot{};
+            if (sfx) sfx->reset();
             sb.sfx = std::move(sfx);
             sb.ids = runtime_.live;
             sb.cvec = runtime_.cvec_cached;

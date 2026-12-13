@@ -18,9 +18,11 @@
 //  12. no proposal keeps the drafter's window; a long, reliable copy takes a wider window than confident drafts would;
 //  13. a short copy that keeps failing loses to confident drafts; windows past 8 rows stay within the cap.
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/spec/suffix_drafter.hpp"
 
 #include <cstdio>
 #include <random>
+#include <vector>
 
 using basalt::spec::DraftPolicy;
 
@@ -217,6 +219,87 @@ int run_draft_policy_test() {
             same = same && x.lookup == y.lookup && x.t == y.t;
         }
         check(same, "untimed: the picks do not depend on the round times");
+    }
+    {   // choose_over_window: uses the drafter's stated confidences for an own_window pick (e.g. DFlash2)
+        DraftPolicy p(8);
+        for (int i = 0; i < 40; ++i) {
+            p.observe(false, 1, 0, 0, 15.0);
+            p.observe(false, 8, 6, 0, 15.0 + 1.5 * 7);
+        }
+        const float weak[7] = {0.95f, 0.40f, 0.30f, 0.25f, 0.20f, 0.15f, 0.10f};
+        const float strong[7] = {0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f, 0.99f};
+        const DraftPolicy::Pick take = p.choose_over_window(8, weak, 7, 7, 16);
+        const DraftPolicy::Pick keep = p.choose_over_window(8, strong, 7, 7, 16);
+        check(take.lookup && take.t == 8, "choose_over_window: long match beats uncertain block drafts");
+        check(!keep.lookup && keep.t == 8, "choose_over_window: near-certain block drafts beat lookup");
+        // Flat GPU-resident round cost curve also takes full 8-row suffix window on 16-tok match
+        DraftPolicy gpu(8, 0.03, true);
+        for (int i = 0; i < 6; ++i) {
+            gpu.observe(false, 2, 1, 0, 10.0);
+            gpu.observe(false, 8, 5, 0, 12.0);
+        }
+        const DraftPolicy::Pick copy_gpu = gpu.choose_over_window(3, weak, 7, 7, 16);
+        check(copy_gpu.lookup && copy_gpu.t == 8, "choose_over_window: flat GPU cost curve takes full 8-row suffix window");
+    }
+    {   // suffix_skip_drafter: works for max_window == 8 (max_drafts == 7) and respects match/rate bars
+        DraftPolicy p(8);
+        check(basalt::spec::suffix_skip_drafter(p, 12, 7, 7), "skip drafter: 12-tok match with full 7/7 drafts skips GPU drafter");
+        check(!basalt::spec::suffix_skip_drafter(p, 11, 7, 7), "skip drafter: <12 match does not skip GPU drafter");
+        check(!basalt::spec::suffix_skip_drafter(p, 16, 6, 7), "skip drafter: partial 6/7 proposal does not skip GPU drafter");
+        check(basalt::spec::suffix_skip_drafter(p, 16, 8, 15), "skip drafter: 16-row window skips at >=8 proposed drafts");
+        for (int i = 0; i < 40; ++i) p.observe(true, 8, 1, 16, 20.0);
+        check(!basalt::spec::suffix_skip_drafter(p, 16, 7, 7), "skip drafter: low empirical lookup_rate disables skip");
+    }
+    {   // suffix_allow_override: short matches never override differing token 0; long matches do when warranted
+        DraftPolicy p(8);
+        const float hi[1] = {0.95f}, lo[1] = {0.70f};
+        check(!basalt::spec::suffix_allow_override(p, 5, 7, lo), "override: short match <8 never overrides differing token 0");
+        check(basalt::spec::suffix_allow_override(p, 8, 7, lo), "override: 8-tok match overrides low-confidence token 0");
+        check(basalt::spec::suffix_allow_override(p, 16, 7, hi), "override: >=16-tok exact match overrides differing token 0");
+    }
+    {   // hybrid_suffix_splice: DFlash2 7-token block bridges an edit back into prompt; suffix replaces uncertain tail
+        basalt::spec::SuffixDrafter sfx(3, 64, 4096);
+        DraftPolicy p(8);
+        std::vector<int32_t> prompt;
+        for (int i = 0; i < 40; ++i) prompt.push_back(1000 + i);
+        // Edit deviates from prompt, then ends on 1003..1007 (5 tokens) before DFlash2 drafts 1008..1010 (8-tok match).
+        prompt.push_back(9001);
+        prompt.push_back(9002);
+        for (int i = 3; i <= 7; ++i) prompt.push_back(1000 + i);
+        sfx.sync(prompt.data(), prompt.size());
+        int32_t dr[7] = {1008, 1009, 1010, 8881, 8882, 8883, 8884};
+        float cf[7] = {0.96f, 0.94f, 0.92f, 0.40f, 0.30f, 0.25f, 0.20f};
+        int nd = 7;
+        const bool spliced = basalt::spec::hybrid_suffix_splice(sfx, p, dr, cf, nd, 7);
+        check(spliced && nd == 7 && dr[0] == 1008 && dr[2] == 1010 && dr[3] == 1011 && dr[6] == 1014,
+              "hybrid splice: confident prefix + verbatim suffix tail replaces uncertain DFlash2 tail");
+        // Short 6-token boilerplate match does not trigger block-tail splice
+        basalt::spec::SuffixDrafter sfx_short(3, 64, 4096);
+        std::vector<int32_t> short_p;
+        for (int i = 0; i < 40; ++i) short_p.push_back(1000 + i);
+        short_p.push_back(9001);
+        for (int i = 5; i <= 7; ++i) short_p.push_back(1000 + i);   // 3 + 3 = 6-tok match (< LONG_ORDER)
+        sfx_short.sync(short_p.data(), short_p.size());
+        int32_t dr_sh[7] = {1008, 1009, 1010, 8881, 8882, 8883, 8884};
+        float cf_sh[7] = {0.96f, 0.94f, 0.92f, 0.40f, 0.30f, 0.25f, 0.20f};
+        int nd_sh = 7;
+        check(!basalt::spec::hybrid_suffix_splice(sfx_short, p, dr_sh, cf_sh, nd_sh, 7),
+              "hybrid splice: short 6-tok match does not overwrite DFlash2 tail");
+        // High-confidence DFlash2 block is not replaced
+        int32_t dr_hi[7] = {1008, 1009, 1010, 8881, 8882, 8883, 8884};
+        float cf_hi[7] = {0.98f, 0.98f, 0.98f, 0.96f, 0.96f, 0.96f, 0.96f};
+        int nd_hi = 7;
+        check(!basalt::spec::hybrid_suffix_splice(sfx, p, dr_hi, cf_hi, nd_hi, 7),
+              "hybrid splice: high-confidence DFlash2 tail is preserved");
+        // Cold prompt (after reset): zero cross-request leakage and returns false
+        sfx.reset();
+        const int32_t cold[] = {1005, 1006, 1007};
+        sfx.sync(cold, 3);
+        int32_t dr_cold[7] = {1008, 1009, 1010, 8881, 8882, 8883, 8884};
+        float cf_cold[7] = {0.96f, 0.94f, 0.92f, 0.40f, 0.30f, 0.25f, 0.20f};
+        int nd_cold = 7;
+        check(!basalt::spec::hybrid_suffix_splice(sfx, p, dr_cold, cf_cold, nd_cold, 7) && dr_cold[3] == 8881,
+              "hybrid splice: reset clears prior request history (zero cross-request leakage)");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
