@@ -27,8 +27,11 @@
 #pragma once
 
 #include <array>
+#include <cstdint>
 
 namespace basalt::spec {
+
+class SuffixDrafter;
 
 class DraftPolicy {
 public:
@@ -57,6 +60,8 @@ public:
     /// The same drafter's window against a lookup proposal of `lookup_k` tokens behind a match of `match`: the lookup
     /// window when its expected tokens per ms beat the drafter's best by the margin.
     Pick choose_window(const float* chance, int n, int lookup_k, int match) const;
+    /// Same as choose_window, when the drafter already picked its own window size `t_draft` from `chance`.
+    Pick choose_over_window(int t_draft, const float* chance, int n, int lookup_k, int match) const;
     /// After such a window: the chances of its t - 1 drafts, the drafts accepted, and the round's time.
     void observe_window(const float* chance, int t, int accepted, double round_ms);
     /// A window whose time is not its own (a batch's): only what its drafts' chances turned out to be worth.
@@ -90,5 +95,16 @@ private:
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kChanceBins> c_ok_{}, c_n_{};       // drafter drafts accepted / tested, by stated chance, decayed
 };
+
+/// Whether prompt lookup already holds a full high-confidence continuation at the next tail, so the GPU drafter can be skipped.
+bool suffix_skip_drafter(const DraftPolicy& policy, int match, int proposed, int max_drafts);
+
+/// Whether a lookup proposal may override a neural drafter's differing first token.
+bool suffix_allow_override(const DraftPolicy& policy, int match, int n_draft, const float* conf);
+
+/// Hybrid drafter -> suffix splice: when a confident prefix of neural drafts re-enters earlier context,
+/// extends or replaces the uncertain tail with the verbatim suffix continuation. Returns true if modified.
+bool hybrid_suffix_splice(const SuffixDrafter& sfx, const DraftPolicy& policy,
+                          int32_t* drafts, float* conf, int& n_draft, int max_drafts);
 
 }  // namespace basalt::spec
