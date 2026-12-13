@@ -110,6 +110,9 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/conversation/conversation_snapshot.cpp
   src/models/qwen4exp/conversation/conversation_state.cpp)
 target_include_directories(model_qwen4exp_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  target_compile_options(model_qwen4exp_engine PRIVATE $<$<COMPILE_LANGUAGE:CXX>:-Werror=dangling-else>)
+endif()
 target_link_libraries(model_qwen4exp_engine PUBLIC core model tiers model_loop model_loop_kernels model_qwen4exp_kernels kernels_cpu window_gemm ${_gpu_runtime_target})
 
 # The prompt path: batched prompt processing (tensor-core GEMMs through cuBLAS).
