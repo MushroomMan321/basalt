@@ -73,13 +73,16 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.T = std::max(1, std::min(is_tree ? sl.n_dr + 1 : own > 0 ? own : w.confident ? sl.n_dr + 1 : bpolicy->window(sl.dprob, sl.n_dr), most));
     w.from_sfx = false;
     w.match = 0;
-    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop; a lone slot's long match may take the window from the drafts
+    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop
         const int k = sl.sfx->propose(most - 1, sl.sbuf);
         w.match = sl.sfx->last_match();
-        const bool allow_override = lone_round && w.match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || sl.n_dr == 0 || sl.dprob[0] < 0.85f);
+        const bool allow_override = basalt::spec::suffix_allow_override(*bpolicy, w.match, sl.n_dr, sl.dprob);
         if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0] || allow_override)) {
-            const basalt::spec::DraftPolicy::Pick pk = own > 0 || is_tree ? bpolicy->choose(w.T, k, w.match)
-                                                           : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
+            const basalt::spec::DraftPolicy::Pick pk = (is_tree || sl.n_dr == 0)
+                                                           ? bpolicy->choose(w.T, k, w.match)
+                                                           : own > 0
+                                                                 ? bpolicy->choose_over_window(w.T, sl.dprob, std::min(sl.n_dr, most - 1), k, w.match)
+                                                                 : bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
             if (pk.lookup) {
                 w.T = std::min(pk.t, most);
                 w.from_sfx = true;
@@ -101,7 +104,7 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.tree_acc = -1;
     if (T > 1 && !w.from_sfx) w.d.tree_accepted = &w.tree_acc;
     w.d.sampling = &sp;
-    w.d.drawn_drafts = !w.from_sfx && T > 1;
+    w.d.drawn_drafts = !w.from_sfx && !sl.hybrid_drafts && T > 1;
     if (sl.pen_n > 0) {
         w.history.resize((size_t) T * sl.pen_n);
         basalt::kernels::penalty_rows(sl.ids.data(), (int64_t) sl.ids.size(), w.win.data(), T, sl.pen_n, w.history.data());
@@ -246,15 +249,17 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     }
     stats_window(b, T - 1, std::max(0, emit_a), emitted);
     sl.n_dr = 0;
+    sl.hybrid_drafts = false;
     w.a = a;
     w.line = line;
     w.fin = fin;
     w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
-    // a lone slot as the solo loop: no drafter pass when prompt lookup already holds a long, reliable match at the new tail
-    if (w.want > 0 && sl.sfx && lone_round) {
-        const int k = sl.sfx->propose(s.max_window() - 1, sl.sbuf);
+    // Skip launching the GPU drafter when prompt lookup already holds a full high-confidence exact match at the new tail.
+    if (w.want > 0 && sl.sfx) {
+        const int max_k = std::min(s.max_window() - 1, (int) std::size(sl.sbuf));
+        const int k = sl.sfx->propose(max_k, sl.sbuf);
         const int m = sl.sfx->last_match();
-        if (m >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && k >= basalt::spec::SuffixDrafter::LONG_ORDER && bpolicy->lookup_rate(m) >= 0.90)
+        if (basalt::spec::suffix_skip_drafter(*bpolicy, m, k, max_k))
             w.want = 0;
     }
     w.drafting = false;
@@ -329,29 +334,23 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
             return false;
         }
         gap_work_ms += std::chrono::duration<double, std::milli>(Clock::now() - draft0).count();
-        // a lone slot as the solo loop: confident drafts that re-enter text the conversation holds go on from it (prompt lookup)
-        if (lone_round && sl.sfx && sl.n_dr >= 4 && sl.n_dr < max_n) {
-            double joint = 1.0;
-            for (int i = 0; i < sl.n_dr; ++i) joint *= (double) sl.dprob[i];
-            if (joint >= 0.60) {
-                int tail_match = 0;
-                const int ext = sl.sfx->propose_after(sl.dr, (size_t) sl.n_dr, max_n - sl.n_dr, sl.dr + sl.n_dr, &tail_match);
-                if (ext > 0 && tail_match >= 6) {
-                    const float q = (float) bpolicy->lookup_rate(tail_match);
-                    for (int j = 0; j < ext; ++j) sl.dprob[sl.n_dr + j] = q;
-                    sl.n_dr += ext;
-                }
-            }
-        }
+        // Hybrid drafter -> suffix splice: extend or replace uncertain neural tail when drafts re-enter earlier context.
+        if (sl.sfx && basalt::spec::hybrid_suffix_splice(*sl.sfx, *bpolicy, sl.dr, sl.dprob, sl.n_dr, max_n))
+            sl.hybrid_drafts = true;
+    } else {
+        sl.n_dr = 0;   // drafts are the next window's only: a round that drafted nothing leaves none behind
+        sl.hybrid_drafts = false;
+    }
+    if (fin == nullptr) {
         if (w.solo) {
             const double ms = s.window_cold() ? 0.0 : std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() - s.window_capture_ms();
             if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
             else bpolicy->observe_window(w.chance, T, a, ms);
-        } else if (!w.from_sfx) {
+        } else if (w.from_sfx) {
+            bpolicy->observe(true, T, a, w.match, 0.0);
+        } else {
             bpolicy->observe_chances(w.chance, T, a);
         }
-    } else {
-        sl.n_dr = 0;   // drafts are the next window's only: a round that drafted nothing leaves none behind
     }
     if (!basalt::core::diagnostics().draft_log.empty()) {
         static FILE* const f = basalt::platform::open_file_utf8(basalt::core::diagnostics().draft_log, "a");
@@ -398,6 +397,7 @@ void Runtime::end_slot(int b, const char* fin) {
     if (!sl.cached) slot_session(b).kv_trim(0);   // nothing keeps the conversation: its cells go back to the KV pool
     sl.idle_busy = busy_now();
     sl.guard.reset();
+    if (sl.sfx) sl.sfx->reset();
 }
 
 namespace {
@@ -633,10 +633,17 @@ bool Runtime::batch_round() {
             if (confident) per_slot_cap = std::min(cap, kSpecMax + 1);
             std::vector<std::vector<double>> joint(slots_in.size());
             for (int i = 0; i < n_local; ++i) {
-                const BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
+                BSlot& sl = bs[(size_t) slots_in[(size_t) i]];
                 double all = 1.0;
-                const int max_k = std::min(sl.n_dr, std::max(0, per_slot_cap - 1));
-                for (int k = 0; k < max_k; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+                const int room = std::max(0, per_slot_cap - 1);
+                if (sl.n_dr > 0) {
+                    const int max_k = std::min(sl.n_dr, room);
+                    for (int k = 0; k < max_k; ++k) joint[(size_t) i].push_back(all *= bpolicy->chance_rate(sl.dprob[k]));
+                } else if (sl.sfx && room > 0) {
+                    const int k_sfx = sl.sfx->propose(std::min(room, (int) std::size(sl.sbuf)), sl.sbuf);
+                    const double q = k_sfx > 0 ? bpolicy->lookup_rate(sl.sfx->last_match()) : 0.0;
+                    for (int k = 0; k < k_sfx; ++k) joint[(size_t) i].push_back(all *= q);
+                }
             }
             const std::vector<int> share =
                 confident ? batch_confident_shares(joint, (int) bs.size(), cap, total_act) : batch_shares(joint, cap);

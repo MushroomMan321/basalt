@@ -1,5 +1,6 @@
 // src/spec/draft_policy.cpp - see include/basalt/spec/draft_policy.hpp.
 #include "basalt/spec/draft_policy.hpp"
+#include "basalt/spec/suffix_drafter.hpp"
 
 #include <algorithm>
 
@@ -132,6 +133,16 @@ DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int loo
     return lookup_over(p.t, drafter_tokens(chance, p.t) / cost_ms(p.t), lookup_k, match);
 }
 
+DraftPolicy::Pick DraftPolicy::choose_over_window(int t_draft, const float* chance, int n, int lookup_k, int match) const {
+    Pick p;
+    const int most = std::clamp(n + 1, 1, max_t_);
+    p.t = std::clamp(t_draft, 1, most);
+    if (lookup_k <= 0) return p;
+    const int eval_t = (chance != nullptr && n > 0) ? p.t : 1;
+    const double tok = eval_t > 1 ? drafter_tokens(chance, eval_t) : 1.0;
+    return lookup_over(p.t, tok / cost_ms(p.t), lookup_k, match);
+}
+
 double DraftPolicy::drafter_tokens(const float* chance, int t) const {
     double e = 1.0, all = 1.0;
     for (int i = 0; i + 1 < t; ++i) {
@@ -163,7 +174,7 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     // need a size not measured yet (or not for long), it is tried (verification keeps the output; only the one
     // round's speed is at stake)
     const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
-    if (t_full > p.t && unmeasured(t_full) && q >= 0.85) {
+    if (t_full > p.t && unmeasured(t_full) && q >= 0.90) {
         p.lookup = true;
         p.t = t_full;
     }
@@ -254,6 +265,92 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         mtp_tok_[t] = mtp_n_[t] > 0 ? (1.0 - kTokAlpha) * mtp_tok_[t] + kTokAlpha * got : got;
         mtp_n_[t] += 1.0;
     }
+}
+
+bool suffix_skip_drafter(const DraftPolicy& policy, int match, int proposed, int max_drafts) {
+    if (max_drafts <= 0) return false;
+    const int need_k = std::min(max_drafts, SuffixDrafter::LONG_ORDER);
+    return match >= 12 && proposed >= need_k && policy.lookup_rate(match) >= 0.90;
+}
+
+bool suffix_allow_override(const DraftPolicy& policy, int match, int n_draft, const float* conf) {
+    if (match < SuffixDrafter::LONG_ORDER) return false;
+    if (n_draft <= 0 || conf == nullptr || conf[0] > 1.5f || conf[0] < 0.85f) return true;
+    return match >= 2 * SuffixDrafter::LONG_ORDER || policy.lookup_rate(match) > policy.chance_rate(conf[0]) + 0.05;
+}
+
+bool hybrid_suffix_splice(const SuffixDrafter& sfx, const DraftPolicy& policy,
+                          int32_t* drafts, float* conf, int& n_draft, int max_drafts) {
+    if (n_draft <= 0 || max_drafts <= 1 || conf[0] > 1.5f) return false;
+    max_drafts = std::min(max_drafts, DraftPolicy::kMaxT - 1);
+    int32_t tail[DraftPolicy::kMaxT] = {};
+    // Full confident drafter output shorter than max_drafts: append verbatim continuation.
+    if (n_draft >= 4 && n_draft < max_drafts) {
+        double joint = 1.0;
+        for (int i = 0; i < n_draft; ++i) joint *= std::clamp((double) conf[i], 0.0, 1.0);
+        if (joint >= 0.60) {
+            int tail_match = 0;
+            const int ext = sfx.propose_after(drafts, (size_t) n_draft, max_drafts - n_draft, tail, &tail_match);
+            if (ext > 0 && tail_match >= 6) {
+                const float q = (float) policy.lookup_rate(tail_match);
+                for (int j = 0; j < ext; ++j) {
+                    drafts[n_draft + j] = tail[j];
+                    conf[n_draft + j] = q;
+                }
+                n_draft += ext;
+                return true;
+            }
+        }
+    }
+    // Block drafter whose confident prefix re-enters earlier context: splice the uncertain tail.
+    if (n_draft < 2) return false;
+    int best_p = -1, best_ext = 0, best_match = 0;
+    double best_gain = 0.0;
+    int32_t best_tail[DraftPolicy::kMaxT] = {};
+    double joint_p = 1.0;
+    for (int p = 1; p < n_draft; ++p) {
+        joint_p *= policy.chance_rate(conf[p - 1]);
+        if (joint_p < 0.65) break;
+        int tail_match = 0;
+        const int ext = sfx.propose_after(drafts, (size_t) p, max_drafts - p, tail, &tail_match);
+        if (ext <= 0 || tail_match < SuffixDrafter::LONG_ORDER) continue;
+        int diff = 0;
+        while (diff < ext && p + diff < n_draft && tail[diff] == drafts[p + diff]) ++diff;
+        if (diff == ext && p + ext <= n_draft) continue;
+        const double q = policy.lookup_rate(tail_match);
+        const int split = p + diff;
+        const int rem_ext = ext - diff;
+        if (split < n_draft && q <= policy.chance_rate(conf[split]) + 0.05) continue;
+        double e_df = 0.0, df_prod = 1.0;
+        for (int j = split; j < n_draft; ++j) {
+            df_prod *= policy.chance_rate(conf[j]);
+            e_df += df_prod;
+        }
+        double e_sfx = 0.0, q_prod = 1.0;
+        for (int j = 0; j < rem_ext; ++j) {
+            q_prod *= q;
+            e_sfx += q_prod;
+        }
+        if (e_sfx <= e_df * 1.10) continue;
+        double joint_split = joint_p;
+        for (int j = p; j < split; ++j) joint_split *= policy.chance_rate(conf[j]);
+        const double gain = joint_split * (e_sfx - e_df);
+        if (gain > best_gain) {
+            best_gain = gain;
+            best_p = split;
+            best_ext = rem_ext;
+            best_match = tail_match;
+            for (int j = 0; j < rem_ext; ++j) best_tail[j] = tail[diff + j];
+        }
+    }
+    if (best_p < 0) return false;
+    const float q = (float) policy.lookup_rate(best_match);
+    for (int j = 0; j < best_ext; ++j) {
+        drafts[best_p + j] = best_tail[j];
+        conf[best_p + j] = q;
+    }
+    n_draft = best_p + best_ext;
+    return true;
 }
 
 }  // namespace basalt::spec
