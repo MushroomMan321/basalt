@@ -60,7 +60,6 @@
 namespace basalt::models::qwen4exp { std::shared_ptr<basalt::program::ProbePeerPath> make_probe_peer_path(); }
 #include "basalt/model/batch_driver.hpp"
 #include "basalt/spec/draft_policy.hpp"
-#include "basalt/spec/suffix_drafter.hpp"
 #include "basalt/core/progress.hpp"
 #include "basalt/vision/encoder_cuda.hpp"
 #include "basalt/vision/mmproj.hpp"
@@ -328,8 +327,6 @@ private:
     std::vector<int32_t> peer_at_start{};
     std::vector<int32_t> prof_rank_start{};
     int64_t rounds{};
-    std::optional<basalt::spec::SuffixDrafter> sfx;
-    std::optional<basalt::spec::DraftPolicy> policy;
     bool mrope_identity{};
     std::vector<const float*> row_ptr{};   ///< the prompt path's rows of a picture, by position
 

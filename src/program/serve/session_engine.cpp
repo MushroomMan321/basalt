@@ -142,8 +142,8 @@ public:
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1" +
                                                     (continuous ? " continuous=1" : "") + (slot_logit_bias() ? " slot_bias=1" : "")
                                               : std::string();
-        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" BASALT_VERSION "\n",
-                    (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
+        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=%d%s engine=" BASALT_VERSION "\n",
+                    (long long) n_vocab, (long long) o.max_context, o.spec, lookup_on() ? o.suffix_draft : 0, slots.c_str());
     }
     bool prompt_window_ready() {
         if (o.deterministic_parity || halted() || !batch_on()) return false;
@@ -862,12 +862,14 @@ public:
         const int k = rt_.sfx->propose(most - 1, sbuf_.data());
         sfx_match = rt_.sfx->last_match();
         const bool is_tree = n_draft_ > 0 && conf_[0] > 1.5f;
-        const bool allow_override = sfx_match >= basalt::spec::SuffixDrafter::LONG_ORDER && (is_tree || n_draft_ == 0 || conf_[0] < 0.85f);
+        const bool allow_override = basalt::spec::suffix_allow_override(*rt_.policy, sfx_match, n_draft_, conf_.data());
         if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0] && !allow_override)) return;
         const int own = rt_.session().own_window(conf_.data(), n_draft_);
-        const basalt::spec::DraftPolicy::Pick pk = (own > 0 || is_tree)
+        const basalt::spec::DraftPolicy::Pick pk = (is_tree || n_draft_ == 0)
                                                        ? rt_.policy->choose(T, k, sfx_match)
-                                                       : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
+                                                       : own > 0
+                                                             ? rt_.policy->choose_over_window(T, conf_.data(), n_draft_, k, sfx_match)
+                                                             : rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
         if (pk.lookup) {
             T = std::min(pk.t, most);
             from_sfx = true;
@@ -902,7 +904,7 @@ public:
         d.n_tokens = T;
         d.pos = p;
         const bool tail_only = e0 == T - 1 && T > 1 && req_logprobs < 0 && (gguard == nullptr || !gguard->on()) && ppl == nullptr;
-        d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
+        d.drawn_drafts = own_drafts_ && !hybrid_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
         if (tail_only) d.next_token = &outv[(size_t) e0];
         else (T > 1 ? d.row_tokens : d.next_token) = outv.data();
         d.sampling = &req_sp;
@@ -968,12 +970,12 @@ public:
         n_draft_ = 0;
         hybrid_drafts_ = false;
         if (!will_draft || max_window() < 2 || ppl != nullptr) return true;
-        // Skip launching the GPU drafter when prompt lookup already has a long high-confidence exact match at the new tail.
+        // Skip launching the GPU drafter when prompt lookup already has a full high-confidence exact match at the new tail.
         if (rt_.sfx && ppl == nullptr && a >= e0) {
             int pre_match = 0;
-            const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_window() - 1, sbuf_.data(), &pre_match);
-            if (pre_match >= 2 * basalt::spec::SuffixDrafter::LONG_ORDER && pre_k >= basalt::spec::SuffixDrafter::LONG_ORDER &&
-                rt_.policy->lookup_rate(pre_match) >= 0.90) {
+            const int max_k = std::min(max_window() - 1, (int) sbuf_.size());
+            const int pre_k = rt_.sfx->propose_after(outv.data() + e0, (size_t) (a - e0 + 1), max_k, sbuf_.data(), &pre_match);
+            if (basalt::spec::suffix_skip_drafter(*rt_.policy, pre_match, pre_k, max_k)) {
                 after_launch();
                 return true;
             }
@@ -997,22 +999,10 @@ public:
             runtime_.err = r.message;
             return false;
         }
-        // Hybrid drafter -> suffix continuation: when confident drafts re-enter verbatim prompt text after an edit,
-        // extend the window up to max_window() - 1 using the suffix index.
-        if (rt_.sfx && ppl == nullptr && n_draft_ >= 4 && n_draft_ < max_window() - 1) {
-            double joint = 1.0;
-            for (int i = 0; i < n_draft_; ++i) joint *= (double) conf_[(size_t) i];
-            if (joint >= 0.60) {
-                int tail_match = 0;
-                const int ext = rt_.sfx->propose_after(drafts_.data(), (size_t) n_draft_, max_window() - 1 - n_draft_,
-                                                       drafts_.data() + n_draft_, &tail_match);
-                if (ext > 0 && tail_match >= 6) {
-                    const float q = (float) rt_.policy->lookup_rate(tail_match);
-                    for (int j = 0; j < ext; ++j) conf_[(size_t) (n_draft_ + j)] = q;
-                    n_draft_ += ext;
-                    hybrid_drafts_ = true;
-                }
-            }
+        // Hybrid drafter -> suffix splice: extend or replace uncertain neural tail when drafts re-enter earlier context.
+        if (rt_.sfx && ppl == nullptr &&
+            basalt::spec::hybrid_suffix_splice(*rt_.sfx, *rt_.policy, drafts_.data(), conf_.data(), n_draft_, max_window() - 1)) {
+            hybrid_drafts_ = true;
         }
         return true;
     }
@@ -1037,7 +1027,9 @@ public:
     void mark_loop_end() {}
     void shed_low() { rt_.shed_if_low(); }
     void stamp_loop_end() {}
-    void decode_end() {}
+    void decode_end() {
+        if (rt_.sfx) rt_.sfx->reset();
+    }
 
 private:
     Flow prepare_image() override;
