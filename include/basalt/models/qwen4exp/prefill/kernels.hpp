@@ -76,6 +76,7 @@ void gr_broadcast(const float* e, float* R, int64_t T, void* stream);
 using kernels::gdn_conv;
 using kernels::gdn_gates;
 using kernels::gdn_recurrence;
+using kernels::gdn_recurrence_f32_conv_fused;
 using kernels::gdn_recurrence_bf16_fused;
 using kernels::gdn_work_bytes;
 using kernels::gdn_work_bytes_fused;

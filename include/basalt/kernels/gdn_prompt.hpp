@@ -29,6 +29,13 @@ uint64_t gdn_work_bytes(int64_t T, int v_heads = 48);
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, void* work, float* y, uint16_t* y16, int64_t T, void* stream,
                     GdnGate act = GdnGate::Sigmoid, float* yn = nullptr, uint8_t* y8 = nullptr, float* y8_scale = nullptr, int v_heads = 48);
+/// Fused-conv exact FP32 GDN prompt path: convolves qkv in-kernel, updates conv history, keeps FP32 y and exact
+/// bitwise parity against gdn_conv + gdn_recurrence.  work needs gdn_work_bytes(T, v_heads) bytes.
+void gdn_recurrence_f32_conv_fused(float* state, float* history, const float* qkv, const float* conv_w,
+                                   const float* gate, const float* beta, const float* z, const float* gamma,
+                                   float eps, void* work, float* y, uint16_t* y16, int64_t T, void* stream,
+                                   GdnGate act = GdnGate::Sigmoid, float* yn = nullptr, uint8_t* y8 = nullptr,
+                                   float* y8_scale = nullptr, int v_heads = 48);
 /// As gdn_recurrence, of BF16 h and z (the prompt chunk's activations), the closing norm straight to E4M3 (y8, y8_scale),
 /// or else rounded to BF16 (yn16) with each token's largest |value| as stored (rowmax, for fp4_dense::quantize_amax).
 void gdn_recurrence_bf16(float* state, const uint16_t* h, const float* gate, const float* beta, const uint16_t* z,

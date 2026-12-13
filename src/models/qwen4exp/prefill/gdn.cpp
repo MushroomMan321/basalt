@@ -39,7 +39,6 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
     if (!lora(core::kLoopA, m.mixed, N, m.ab, 2 * HV) || !lora(core::kLoopB, m.mixed, N, m.ab + HV, 2 * HV)) return false;
     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs, (int) HV);
-    if (!bf16_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, m.cs, (int) HV);
     if (layout.dtype == kernels::GdnStateDtype::Fp16Scaled) kernels::gdn_state_unpack_fp16s(packed, state, (int) HV, m.cs);
     else if (layout.dtype == kernels::GdnStateDtype::Fp8Scaled) kernels::gdn_state_unpack_fp8s(packed, state, (int) HV, m.cs);
     const auto bo_epi = bf16_hc ? i8::Epilogue::StoreBF16 : i8::Epilogue::Store;
@@ -68,9 +67,10 @@ bool Prefill::Run::Chunk::gdn(const core::LayerView& v) {
             if (!dense_proj(m.gemm, v, m.y_h, T, {{"ssm_out.weight", wo, bo_dst}}, err, bo_epi)) return false;
         }
     } else {
-        // the conv input is dead after the conv: the recurrence's scratch
-        gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.qkv, m.y, m.y_h, T, m.cs,
-                       act, nullptr, nullptr, nullptr, (int) HV);
+        // Fused-conv exact FP32 recurrence: convolves qkv in-kernel and uses m.gdn_work (aliases m.hbuf) as scratch.
+        gdn_recurrence_f32_conv_fused(state, conv, m.qkv, (const float*) wc->data, m.gate, m.beta, m.z,
+                                      (const float*) wnm->data, EPS, m.gdn_work, m.y, m.y_h, T, m.cs,
+                                      act, nullptr, nullptr, nullptr, (int) HV);
         if (layout.dtype == kernels::GdnStateDtype::Fp16Scaled) kernels::gdn_state_pack_fp16s(state, packed, (int) HV, m.cs);
         else if (layout.dtype == kernels::GdnStateDtype::Fp8Scaled) kernels::gdn_state_pack_fp8s(state, packed, (int) HV, m.cs);
         if (!dense_proj(m.gemm, v, m.y_h, T, {{"ssm_out.weight", wo, bo_dst}}, err, bo_epi)) return false;
