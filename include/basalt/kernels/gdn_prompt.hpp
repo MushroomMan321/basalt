@@ -34,5 +34,12 @@ void gdn_recurrence(float* state, const float* h, const float* gate, const float
 void gdn_recurrence_bf16(float* state, const uint16_t* h, const float* gate, const float* beta, const uint16_t* z,
                          const float* gamma, float eps, void* work, float* y, int64_t T, void* stream, GdnGate act,
                          uint8_t* y8, float* y8_scale, uint16_t* yn16 = nullptr, float* rowmax = nullptr, int v_heads = 48);
+/// Fused 4-tap causal conv + SiLU + GDN recurrence: reads raw qkv and conv history/weights directly without
+/// materializing the intermediate [T, C] conv output buffer, then updates history to the chunk's last three inputs.
+void gdn_conv_recurrence(float* state, float* history, const float* qkv, const float* conv_w,
+                         const float* gate, const float* beta, const float* z, const float* gamma,
+                         float eps, void* work, float* y, uint16_t* y16, int64_t T, void* stream,
+                         GdnGate act = GdnGate::Sigmoid, float* yn = nullptr, uint8_t* y8 = nullptr,
+                         float* y8_scale = nullptr, int v_heads = 48);
 
 }  // namespace basalt::kernels

@@ -422,6 +422,64 @@ void bench(int64_t T) {
     cudaEventDestroy(e1);
 }
 
+int check_fused_conv(int64_t T, int v_heads, uint64_t seed) {
+    const int c_ch = 2 * HK * S + v_heads * S;
+    const size_t st_n = (size_t) S * v_heads * S;
+    const size_t y_n = (size_t) T * v_heads * S;
+    const size_t hist_n = (size_t) c_ch * 3;
+    float* qkv = dalloc<float>((size_t) T * c_ch);
+    float* hbuf = dalloc<float>((size_t) T * c_ch);
+    float* conv_w = dalloc<float>((size_t) c_ch * 4);
+    float* hist0 = dalloc<float>(hist_n);
+    float* hist_ref = dalloc<float>(hist_n);
+    float* hist_new = dalloc<float>(hist_n);
+    float* gate = dalloc<float>((size_t) T * v_heads);
+    float* beta = dalloc<float>((size_t) T * v_heads);
+    float* z = dalloc<float>((size_t) T * v_heads * S);
+    float* gamma = dalloc<float>(S);
+    float* state0 = dalloc<float>(st_n);
+    float* state_ref = dalloc<float>(st_n);
+    float* state_new = dalloc<float>(st_n);
+    float* y_ref = dalloc<float>(y_n);
+    float* y_new = dalloc<float>(y_n);
+    uint16_t* y16_ref = dalloc<uint16_t>(y_n);
+    uint16_t* y16_new = dalloc<uint16_t>(y_n);
+    void* work = nullptr;
+    ck(cudaMalloc(&work, basalt::prefill::gdn_work_bytes(T, v_heads) + 256), "work");
+    fill_gauss<<<4096, 256>>>(qkv, (int64_t) T * c_ch, 1.0f, seed);
+    fill_gauss<<<1024, 256>>>(conv_w, (int64_t) c_ch * 4, 0.25f, seed + 1);
+    fill_gauss<<<1024, 256>>>(hist0, (int64_t) hist_n, 0.5f, seed + 2);
+    fill_gates<<<1024, 256>>>(gate, beta, (int64_t) T * v_heads, seed + 3, 0);
+    fill_gauss<<<4096, 256>>>(z, (int64_t) y_n, 1.0f, seed + 4);
+    fill_gauss<<<1, 128>>>(gamma, S, 0.1f, seed + 5, 1.0f);
+    fill_gauss<<<1024, 256>>>(state0, (int64_t) st_n, 0.05f, seed + 6);
+    ck(cudaMemcpy(hist_ref, hist0, hist_n * 4, cudaMemcpyDeviceToDevice), "hist_ref");
+    ck(cudaMemcpy(hist_new, hist0, hist_n * 4, cudaMemcpyDeviceToDevice), "hist_new");
+    ck(cudaMemcpy(state_ref, state0, st_n * 4, cudaMemcpyDeviceToDevice), "state_ref");
+    ck(cudaMemcpy(state_new, state0, st_n * 4, cudaMemcpyDeviceToDevice), "state_new");
+    basalt::prefill::gdn_conv(hist_ref, qkv, conv_w, hbuf, T, nullptr, v_heads);
+    basalt::prefill::gdn_recurrence(state_ref, hbuf, gate, beta, z, gamma, EPS, work, y_ref, y16_ref, T, nullptr,
+                                    basalt::kernels::GdnGate::Silu, nullptr, nullptr, nullptr, v_heads);
+    basalt::prefill::gdn_conv_recurrence(state_new, hist_new, qkv, conv_w, gate, beta, z, gamma, EPS, work, y_new,
+                                         y16_new, T, nullptr, basalt::kernels::GdnGate::Silu, nullptr, nullptr, nullptr,
+                                         v_heads);
+    ck(cudaDeviceSynchronize(), "fused_conv");
+    const auto yr = down(y_ref, y_n), yn = down(y_new, y_n);
+    const auto sr = down(state_ref, st_n), sn = down(state_new, st_n);
+    const auto hr = down(hist_ref, hist_n), hn = down(hist_new, hist_n);
+    const auto y16r = down(y16_ref, y_n), y16n = down(y16_new, y_n);
+    int diffs = 0;
+    for (size_t i = 0; i < y_n; ++i) diffs += (std::memcmp(&yr[i], &yn[i], 4) != 0);
+    for (size_t i = 0; i < st_n; ++i) diffs += (std::memcmp(&sr[i], &sn[i], 4) != 0);
+    for (size_t i = 0; i < hist_n; ++i) diffs += (std::memcmp(&hr[i], &hn[i], 4) != 0);
+    for (size_t i = 0; i < y_n; ++i) diffs += (y16r[i] != y16n[i]);
+    std::printf("fused_conv T=%-5lld HV=%d: bit_diffs=%d%s\n", (long long) T, v_heads, diffs, diffs ? " FAIL" : "");
+    cudaFree(qkv); cudaFree(hbuf); cudaFree(conv_w); cudaFree(hist0); cudaFree(hist_ref); cudaFree(hist_new);
+    cudaFree(gate); cudaFree(beta); cudaFree(z); cudaFree(gamma); cudaFree(state0); cudaFree(state_ref);
+    cudaFree(state_new); cudaFree(y_ref); cudaFree(y_new); cudaFree(y16_ref); cudaFree(y16_new); cudaFree(work);
+    return diffs ? 1 : 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -438,6 +496,9 @@ int main(int argc, char** argv) {
     if (do_bench) {
         for (int64_t T : {4096, 16384, 32768}) bench(T);
     } else {
+        for (int hv : {32, 48})
+            for (int64_t T : {1, 2, 3, 5, 16, 17, 65, 100, 1000, 4099})
+                fails += check_fused_conv(T, hv, seed + (uint64_t) T + (uint64_t) hv * 97);
         for (int64_t T : {1, 5, 16, 17, 100, 1000, 4099}) fails += check(T, seed + (uint64_t) T);
         // the decay's extremes, and a whole production chunk in one call
         for (int64_t T : {100, 1000, 4099}) fails += check(T, seed + (uint64_t) T, 1);
