@@ -1,0 +1,326 @@
+"""The NemoChonk (Mistral Large 5 / NemoChonk-Nano-95B) dialect: tekken v15 special tokens,
+[THINK]...[/THINK] reasoning, [TOOL_CALLS]name[ARGS]{...} tool calls, and per-request
+reasoning_effort (`low` | `high` | `max`) via [MODEL_SETTINGS]...[/MODEL_SETTINGS].
+
+Recommended default sampling: temperature=1.0, top_p=1.0, min_p=0.005.
+"""
+from __future__ import annotations
+
+import json
+
+from serve import frontend
+from serve.frontend import Event, ToolCall
+from serve.models import Dialect
+
+BOS, EOS = "<s>", "</s>"
+INST, INST_END = "[INST]", "[/INST]"
+SYS, SYS_END = "[SYSTEM_PROMPT]", "[/SYSTEM_PROMPT]"
+AVAIL_TOOLS, AVAIL_TOOLS_END = "[AVAILABLE_TOOLS]", "[/AVAILABLE_TOOLS]"
+TOOL_RES, TOOL_RES_END = "[TOOL_RESULTS]", "[/TOOL_RESULTS]"
+TOOL_CONTENT = "[TOOL_CONTENT]"
+CALL, ARGS, CALL_ID = "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"
+THINK, THINK_END = "[THINK]", "[/THINK]"
+SETTINGS, SETTINGS_END = "[MODEL_SETTINGS]", "[/MODEL_SETTINGS]"
+IMG, IMG_BREAK, IMG_END = "[IMG]", "[IMG_BREAK]", "[IMG_END]"
+
+DEFAULT_SAMPLING = {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
+VALID_EFFORTS = ("low", "high", "max")
+
+HOLD = (CALL, ARGS, CALL_ID, THINK, THINK_END, EOS, INST, INST_END)
+
+
+class NemoChonkTemplate:
+    """Prompt renderer for Mistral Tekken v15 chat, tools, reasoning_effort, and images."""
+
+    def __init__(self, source: str = ""):
+        self.source = source
+
+    @staticmethod
+    def _format_tools(tools: list[dict] | None) -> str:
+        if not tools:
+            return ""
+        formatted = []
+        for t in tools:
+            if "function" in t and isinstance(t["function"], dict):
+                formatted.append({"type": "function", "function": t["function"]})
+            else:
+                formatted.append({"type": "function", "function": t})
+        return f"{AVAIL_TOOLS}{json.dumps(formatted, ensure_ascii=False)}{AVAIL_TOOLS_END}"
+
+    def render(
+        self,
+        messages: list[dict],
+        tools: list[dict] | None = None,
+        add_generation_prompt: bool = True,
+        **kwargs,
+    ) -> str:
+        effort = kwargs.get("reasoning_effort", "high")
+        if effort is not None and effort not in VALID_EFFORTS:
+            raise ValueError(f"unsupported reasoning_effort {effort!r}; expected one of {VALID_EFFORTS}")
+        enable_thinking = kwargs.get("enable_thinking", True)
+        preserve_thinking = kwargs.get("preserve_thinking", False)
+
+        parts: list[str] = [BOS]
+
+        # Extract optional leading system message
+        idx = 0
+        if messages and messages[0].get("role") == "system":
+            sys_text = messages[0].get("content") or ""
+            parts.append(f"{SYS}{sys_text}{SYS_END}")
+            idx = 1
+
+        # Model settings block (reasoning_effort: low | high | max)
+        if effort is not None:
+            settings_obj = {"reasoning_effort": effort}
+            parts.append(f"{SETTINGS}{json.dumps(settings_obj, ensure_ascii=False)}{SETTINGS_END}")
+
+        if tools:
+            parts.append(self._format_tools(tools))
+
+        last_user_idx = -1
+        for i, m in enumerate(messages):
+            if m.get("role") == "user":
+                last_user_idx = i
+
+        while idx < len(messages):
+            m = messages[idx]
+            role = m.get("role", "")
+            content = m.get("content") or ""
+            if role == "user":
+                parts.append(f"{INST}{content}{INST_END}")
+            elif role == "assistant":
+                reasoning = m.get("reasoning_content") or m.get("reasoning") or ""
+                if reasoning and (preserve_thinking or idx > last_user_idx):
+                    parts.append(f"{THINK}{reasoning}{THINK_END}")
+                if content:
+                    parts.append(content)
+                for tc in m.get("tool_calls") or []:
+                    fn = tc.get("function", tc)
+                    name = fn.get("name", "")
+                    raw_args = fn.get("arguments", {})
+                    args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args, ensure_ascii=False)
+                    cid = tc.get("id")
+                    if cid:
+                        parts.append(f"{CALL}{name}{CALL_ID}{cid}{ARGS}{args_str}")
+                    else:
+                        parts.append(f"{CALL}{name}{ARGS}{args_str}")
+                parts.append(EOS)
+            elif role == "tool":
+                cid = m.get("tool_call_id") or ""
+                body = f"{CALL_ID}{cid}{TOOL_CONTENT}{content}" if cid else f"{TOOL_CONTENT}{content}"
+                parts.append(f"{TOOL_RES}{body}{TOOL_RES_END}")
+            idx += 1
+
+        if add_generation_prompt and not enable_thinking:
+            parts.append(f"{THINK}{THINK_END}")
+        return "".join(parts)
+
+
+def _scan_json_object(buf: str) -> tuple[int, int] | None:
+    """Find the span (start, end) of one complete balanced JSON object starting at the first '{' in `buf`.
+    Returns None if incomplete.
+    """
+    start = buf.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(buf)):
+        ch = buf[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return (start, i + 1)
+    return None
+
+
+class NemoChonkParser:
+    """Incremental streaming parser for NemoChonk replies:
+      [THINK]reasoning[/THINK]answer[TOOL_CALLS]fn_name[ARGS]{"k": "v"}[TOOL_CALLS]...
+    Handles arbitrary chunk splits (down to 1 char) across markers and JSON arguments.
+    """
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
+        self.state = "content"
+        self.thinking_enabled = thinking
+        self.buf = ""
+        self.stream_tools = stream_tools
+        self.tools = tools or []
+        self.call: ToolCall | None = None
+        self._call_stage = ""          # "name" | "args"
+        self._call_id: str | None = None
+        self._streamed_args_len = 0
+        self.calls_seen = False
+
+    def _emit(self, out: list[Event], kind: str, upto: int) -> None:
+        if upto > 0:
+            out.append(Event(kind, self.buf[:upto]))
+            self.buf = self.buf[upto:]
+
+    def _reasoning(self, out: list[Event]) -> bool:
+        end = self.buf.find(THINK_END)
+        if end >= 0:
+            self._emit(out, "reasoning", end)
+            self.buf = self.buf[len(THINK_END):]
+            self.state = "content"
+            return True
+        keep = frontend.hold_back(self.buf, HOLD)
+        self._emit(out, "reasoning", len(self.buf) - keep)
+        return False
+
+    def _content(self, out: list[Event]) -> bool:
+        think_at = self.buf.find(THINK)
+        call_at = self.buf.find(CALL)
+
+        if think_at >= 0 and (call_at < 0 or think_at < call_at):
+            self._emit(out, "content", think_at)
+            self.buf = self.buf[len(THINK):]
+            self.state = "reasoning"
+            return True
+
+        if call_at >= 0:
+            self._emit(out, "content", call_at)
+            self.buf = self.buf[len(CALL):]
+            self.state = "call"
+            self._call_stage = "name"
+            self._call_id = None
+            self.call = None
+            self._streamed_args_len = 0
+            self.calls_seen = True
+            return True
+
+        keep = frontend.hold_back(self.buf, HOLD)
+        self._emit(out, "content", len(self.buf) - keep)
+        return False
+
+    def _call(self, out: list[Event]) -> bool:
+        if self._call_stage == "name":
+            args_at = self.buf.find(ARGS)
+            if args_at < 0:
+                return False
+            header = self.buf[:args_at]
+            self.buf = self.buf[args_at + len(ARGS):]
+            cid_at = header.find(CALL_ID)
+            if cid_at >= 0:
+                fn_name = header[:cid_at].strip()
+                cid = header[cid_at + len(CALL_ID):].strip()
+                self.call = ToolCall(name=fn_name, arguments={}, id=cid) if cid else ToolCall(name=fn_name, arguments={})
+            else:
+                self.call = ToolCall(name=header.strip(), arguments={})
+            if self.stream_tools:
+                out.append(Event("tool_start", call=self.call))
+            self._call_stage = "args"
+            self._streamed_args_len = 0
+            return True
+
+        # _call_stage == "args": parse one balanced JSON object (or wait for delimiter)
+        assert self.call is not None
+        span = _scan_json_object(self.buf)
+        if span is None:
+            # Stream incremental JSON prefix safely (only after opening '{')
+            if self.stream_tools:
+                open_at = self.buf.find("{")
+                if open_at >= 0:
+                    avail = self.buf[open_at:]
+                    keep = frontend.hold_back(avail, HOLD)
+                    safe_len = len(avail) - keep
+                    if safe_len > self._streamed_args_len:
+                        chunk = avail[self._streamed_args_len:safe_len]
+                        self._streamed_args_len = safe_len
+                        out.append(Event("tool_args", chunk, call=self.call))
+            return False
+
+        start, end = span
+        raw_json = self.buf[start:end]
+        if self.stream_tools and len(raw_json) > self._streamed_args_len:
+            out.append(Event("tool_args", raw_json[self._streamed_args_len:], call=self.call))
+        try:
+            parsed = json.loads(raw_json)
+            if not isinstance(parsed, dict):
+                parsed = {"value": parsed}
+        except ValueError:
+            parsed = {}
+        final_call = ToolCall(name=self.call.name, arguments=parsed, id=self.call.id)
+        out.append(Event("tool_call", call=final_call))
+        self.buf = self.buf[end:]
+        self.call = None
+        self._call_stage = ""
+        self._streamed_args_len = 0
+        self.state = "content"
+        return True
+
+    def feed(self, delta: str) -> list[Event]:
+        self.buf += delta
+        out: list[Event] = []
+        while True:
+            moved = {"reasoning": self._reasoning, "content": self._content, "call": self._call}[self.state](out)
+            if not moved:
+                return out
+
+    def finish(self) -> list[Event]:
+        out: list[Event] = []
+        while self.state == "call" and self._call(out):
+            pass
+        if self.state == "call":
+            # Drop incomplete trailing tool call
+            self.call = None
+            self._call_stage = ""
+            self.buf = ""
+            self.state = "content"
+        if self.buf:
+            self._emit(out, self.state, len(self.buf))
+        return out
+
+
+class NemoChonk(Dialect):
+    name = "nemochonk"
+    stop_texts = (EOS,)
+    reasoning_close = THINK_END
+    call_newlines = 0
+    image_pad = IMG
+    image_start = ""
+    default_sampling = dict(DEFAULT_SAMPLING)
+    caps = {
+        "supports_tool_calls": True,
+        "supports_parallel_tool_calls": True,
+        "supports_reasoning_effort": True,
+        "supports_system_role": True,
+        "supports_preserve_reasoning": True,
+    }
+
+    def effort_level(self, level):
+        if isinstance(level, int):
+            if level <= 2048:
+                return "low"
+            if level <= 8192:
+                return "high"
+            return "max"
+        mapping = {"minimal": "low", "low": "low", "medium": "high", "high": "high", "max": "max"}
+        if level not in mapping:
+            raise ValueError(f"unknown reasoning effort {level!r}: use low, high or max")
+        return mapping[level]
+
+    def template(self, source: str = ""):
+        return NemoChonkTemplate(source)
+
+    def parser(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
+        return NemoChonkParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+
+    def literal_tags(self, controls):
+        return frontend.literal_tags(controls)
+
+    def forced_opening(self, name: str | None) -> str:
+        return CALL + (f"{name}{ARGS}" if name else "")

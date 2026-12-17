@@ -6,6 +6,7 @@ chat template), so no weights are needed. Any byte maps to a printable character
 """
 from __future__ import annotations
 
+import base64
 import json
 import pathlib
 import sys
@@ -351,6 +352,138 @@ class Tokenizer:
 
     def decode(self, ids: list[int], errors: str = "replace") -> str:
         return b"".join(self.token_bytes(i) for i in ids).decode("utf-8", errors=errors)
+
+
+# ------------------------------------------------------------------ Mistral Tekken v15 (n4-v6) byte-level BPE
+class TekkenV15Tokenizer:
+    """Mistral Tekken v15 (`tekken.json`, `n4-v6`) byte-level BPE tokenizer.
+
+    Layout:
+      - IDs `[0 .. default_num_special_tokens - 1]` (1000 tokens): special/control tokens from `special_tokens`.
+        Control tokens (`is_control=True`: `<s>`, `</s>`, `[INST]`, `[/INST]`, `[TOOL_CALLS]`, `[ARGS]`,
+        `[MODEL_SETTINGS]`, ...) match only when `parse_special=True`; non-control specials (`[THINK]`, `[/THINK]`)
+        match whenever `parse_special=True` (and can also be emitted/decoded cleanly).
+      - IDs `[1000 .. vocab_size - 1]` (261,144 tokens): byte-level BPE tokens ordered by merge rank.
+    """
+
+    def __init__(self, data: dict):
+        cfg = data["config"]
+        self.version: str = str(cfg.get("version", ""))
+        self.vocab_size: int = int(cfg["default_vocab_size"])
+        self.num_special: int = int(cfg["default_num_special_tokens"])
+        self.pattern_str: str = str(cfg["pattern"])
+        self._re = regex.compile(self.pattern_str)
+
+        self.special_to_id: dict[str, int] = {}
+        self.id_to_special: dict[int, str] = {}
+        self.control_specials: set[str] = set()
+        self.user_specials: set[str] = set()
+        for entry in data.get("special_tokens", []):
+            rank = int(entry["rank"])
+            tok = str(entry["token_str"])
+            is_ctrl = bool(entry.get("is_control", True))
+            self.special_to_id[tok] = rank
+            self.id_to_special[rank] = tok
+            if is_ctrl:
+                self.control_specials.add(tok)
+            else:
+                self.user_specials.add(tok)
+
+        self.bytes_to_rank: dict[bytes, int] = {}
+        self.rank_to_bytes: dict[int, bytes] = {}
+        for entry in data["vocab"]:
+            rank = int(entry["rank"])
+            raw = base64.b64decode(entry["token_bytes"])
+            self.bytes_to_rank[raw] = rank
+            self.rank_to_bytes[rank] = raw
+
+        # Precompile longest-first special matcher (excluding synthetic <SPECIAL_N> placeholders)
+        named_all = sorted(
+            (s for s in self.special_to_id if not s.startswith("<SPECIAL_")),
+            key=len,
+            reverse=True,
+        )
+        named_user = sorted(
+            (s for s in self.user_specials if not s.startswith("<SPECIAL_")),
+            key=len,
+            reverse=True,
+        )
+        self._re_all_special = regex.compile("|".join(regex.escape(s) for s in named_all)) if named_all else None
+        self._re_user_special = regex.compile("|".join(regex.escape(s) for s in named_user)) if named_user else None
+
+        self.bos_id = self.special_to_id.get("<s>", 1)
+        self.eos_id = self.special_to_id.get("</s>", 2)
+        self.pad_id = self.special_to_id.get("<pad>", 11)
+        self.model_settings_builder = data.get("model_settings_builder") or {}
+
+    @classmethod
+    def from_file(cls, path: str | pathlib.Path) -> "TekkenV15Tokenizer":
+        data = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
+        return cls(data)
+
+    def _bpe_bytes(self, piece: bytes) -> list[int]:
+        if not piece:
+            return []
+        direct = self.bytes_to_rank.get(piece)
+        if direct is not None:
+            return [self.num_special + direct]
+        parts = [bytes([b]) for b in piece]
+        ranks = self.bytes_to_rank
+        while len(parts) > 1:
+            best_rank = None
+            best_i = -1
+            for i in range(len(parts) - 1):
+                r = ranks.get(parts[i] + parts[i + 1])
+                if r is not None and (best_rank is None or r < best_rank):
+                    best_rank = r
+                    best_i = i
+            if best_rank is None:
+                break
+            parts[best_i : best_i + 2] = [parts[best_i] + parts[best_i + 1]]
+        return [self.num_special + ranks[p] for p in parts]
+
+    def encode(self, text: str, parse_special: bool = True) -> list[int]:
+        if not text:
+            return []
+        sp_re = self._re_all_special if parse_special else self._re_user_special
+        if sp_re is None:
+            out: list[int] = []
+            for m in self._re.finditer(text):
+                out.extend(self._bpe_bytes(m.group(0).encode("utf-8")))
+            return out
+        out = []
+        pos = 0
+        for m in sp_re.finditer(text):
+            if m.start() > pos:
+                for pm in self._re.finditer(text[pos : m.start()]):
+                    out.extend(self._bpe_bytes(pm.group(0).encode("utf-8")))
+            out.append(self.special_to_id[m.group(0)])
+            pos = m.end()
+        if pos < len(text):
+            for pm in self._re.finditer(text[pos:]):
+                out.extend(self._bpe_bytes(pm.group(0).encode("utf-8")))
+        return out
+
+    def token_bytes(self, tid: int) -> bytes:
+        if tid < self.num_special:
+            return self.id_to_special.get(tid, f"<SPECIAL_{tid}>").encode("utf-8")
+        return self.rank_to_bytes[tid - self.num_special]
+
+    def decode(self, ids: list[int], skip_special_tokens: bool = False, errors: str = "replace") -> str:
+        buf = bytearray()
+        parts: list[str] = []
+        for tid in ids:
+            if tid < self.num_special:
+                if buf:
+                    parts.append(buf.decode("utf-8", errors=errors))
+                    buf.clear()
+                if not skip_special_tokens:
+                    parts.append(self.id_to_special.get(tid, f"<SPECIAL_{tid}>"))
+            else:
+                buf.extend(self.rank_to_bytes[tid - self.num_special])
+        if buf:
+            parts.append(buf.decode("utf-8", errors=errors))
+        return "".join(parts)
 
 
 # ------------------------------------------------------------------ the pack's tokenizer/ directory

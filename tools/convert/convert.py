@@ -1150,11 +1150,16 @@ def requant_dense(a) -> None:
 
 
 def checkpoint_model_type(d: Path) -> str | None:
-    """The `model_type` of a checkpoint directory's config.json (None when it has none)."""
+    """The `model_type` of a checkpoint directory's config.json (or Mistral params.json)."""
     cfg = d / "config.json"
-    if not cfg.is_file():
-        return None
-    return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
+    if cfg.is_file():
+        return json.loads(cfg.read_text(encoding="utf-8")).get("model_type")
+    params = d / "params.json"
+    if params.is_file():
+        p = json.loads(params.read_text(encoding="utf-8"))
+        if "hybrid_layer_pattern" in p and "gdp" in p and isinstance(p.get("residual"), dict) and "wide_residual" in p["residual"]:
+            return "nemochonk"
+    return None
 
 
 def main():
@@ -1319,6 +1324,10 @@ def main():
             ap.error("--dflash2 goes with an inkling2 checkpoint; use --drafter for qwen35")
         if a.trunk:
             ap.error("--trunk goes with an inkling2 checkpoint")
+        if checkpoint_model_type(Path(a.checkpoint)) == "nemochonk":
+            import checkpoint_nemochonk as N
+            N.build(a, Job, fingerprint)
+            return
         if checkpoint_model_type(Path(a.checkpoint)) == "ernie5_5_moe":
             if a.drafter or a.head:
                 ap.error("--drafter and --head go with a qwen35 checkpoint")
