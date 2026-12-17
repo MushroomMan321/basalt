@@ -141,6 +141,34 @@ void gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const Swi
 }
 
 template <int NT>
+void nongated_rows(const uint8_t* w0, size_t row_bytes, int n, float clamp_limit, const void* const* act,
+                   float* const* ff, int r0, int r1) {
+    const block_q8_0* y[NT];
+    for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
+    const int npairs = n / (2 * QK_MXFP4);
+    TokPair* tb = tok_buf();
+    prep_tokens<NT>(y, npairs, tb);
+    float res[2][kMaxT];
+    int r = r0;
+    if constexpr (NT <= 2) {
+        for (; r + 2 <= r1; r += 2) {
+            const block_mxfp4* w[2] = {(const block_mxfp4*) (w0 + (size_t) r * row_bytes),
+                                       (const block_mxfp4*) (w0 + (size_t) (r + 1) * row_bytes)};
+            rows_dot<2, NT>(w, npairs, tb, res);
+            for (int t = 0; t < NT; ++t) {
+                ff[t][r] = clamped_relu2(clamp_limit, res[0][t]);
+                ff[t][r + 1] = clamped_relu2(clamp_limit, res[1][t]);
+            }
+        }
+    }
+    for (; r < r1; ++r) {
+        const block_mxfp4* w[1] = {(const block_mxfp4*) (w0 + (size_t) r * row_bytes)};
+        rows_dot<1, NT>(w, npairs, tb, res);
+        for (int t = 0; t < NT; ++t) ff[t][r] = clamped_relu2(clamp_limit, res[0][t]);
+    }
+}
+
+template <int NT>
 void down_rows(const uint8_t* w0, size_t row_bytes, int n, const void* const* act, float* const* out, int r0, int r1) {
     const block_q8_0* y[NT];
     for (int t = 0; t < NT; ++t) y[t] = (const block_q8_0*) act[t];
@@ -184,6 +212,25 @@ void BASALT_MXFP4_EXPORT(mxfp4_256_gu_rows)(const uint8_t* blob, size_t gu_row, 
             case 6: gu_rows<6>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
             case 7: gu_rows<7>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
             case 8: gu_rows<8>(blob, gu_row, up_off, n, glu, a, o, r0, r1); break;
+        }
+    }
+}
+
+void BASALT_MXFP4_EXPORT(mxfp4_256_nongated_rows)(const uint8_t* w, size_t row_bytes, int n, float clamp_limit,
+                                                  const void* const* act, int nt, float* const* ff, int r0, int r1) {
+    for (int t0 = 0; t0 < nt; t0 += kMaxT) {
+        const int k = nt - t0 < kMaxT ? nt - t0 : kMaxT;
+        const void* const* a = act + t0;
+        float* const* o = ff + t0;
+        switch (k) {
+            case 1: nongated_rows<1>(w, row_bytes, n, clamp_limit, a, o, r0, r1); break;
+            case 2: nongated_rows<2>(w, row_bytes, n, clamp_limit, a, o, r0, r1); break;
+            case 3: nongated_rows<3>(w, row_bytes, n, clamp_limit, a, o, r0, r1); break;
+            case 4: nongated_rows<4>(w, row_bytes, n, clamp_limit, a, o, r0, r1); break;
+            case 5: nongated_rows<5>(w, row_bytes, n, clamp_limit, a, o, r0, r1); break;
+            case 6: nongated_rows<6>(w, row_bytes, n, clamp_limit, a, o, r0, r1); break;
+            case 7: nongated_rows<7>(w, row_bytes, n, clamp_limit, a, o, r0, r1); break;
+            case 8: nongated_rows<8>(w, row_bytes, n, clamp_limit, a, o, r0, r1); break;
         }
     }
 }

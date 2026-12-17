@@ -29,7 +29,24 @@ namespace {
 
 const ggml_type_traits_cpu* traits(int type) { return ggml_get_type_traits_cpu((ggml_type) type); }
 
-SwiGlu glu_of(const NativeFmt& f) { return {f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu}; }
+SwiGlu glu_of(const NativeFmt& f) {
+    return {f.swiglu_limit, f.gate_softcap, f.up_softcap, f.gelu, f.clamped_relu2_limit};
+}
+
+// Non-gated 2-matrix W1 rows through ggml's single-token dot, then Clamped-ReLU^2.
+void gu_rows_ggml_nongated(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
+                           int r0, int r1) {
+    const ggml_vec_dot_t dot = traits(f.gu_type)->vec_dot;
+    const int n = (int) f.n_embd;
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* wr = blob + (size_t) r * f.gu_row;
+        for (int t = 0; t < nt; ++t) {
+            float g = 0.f;
+            dot(n, &g, 0, wr, 0, act[t], 0, 1);
+            ff[t][r] = clamped_relu2(f.clamped_relu2_limit, g);
+        }
+    }
+}
 
 // The gate/up rows through ggml's single-token dot, then the layer's SwiGLU.
 void gu_rows_ggml(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff, int r0,
@@ -201,7 +218,7 @@ void mx8_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* h
 }  // namespace
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
-                float swiglu_limit, int up_type) {
+                float swiglu_limit, int up_type, bool non_gated, float clamped_relu2_limit) {
     if (up_type < 0) up_type = gu_type;
     if (exl3_supported(gu_type) || exl3_supported(d_type)) {
         if constexpr (platform::kArm64) {
@@ -304,12 +321,14 @@ bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt
     f.n_ffk = n_ffk;
     f.swiglu_limit = swiglu_limit;
     f.gate_softcap = f.up_softcap = 0.f;
-    f.up_type = up_type;
+    f.non_gated = non_gated;
+    f.clamped_relu2_limit = clamped_relu2_limit;
+    f.up_type = non_gated ? -1 : up_type;
     f.gu_row = ggml_row_size((ggml_type) gu_type, n_embd);
-    f.up_row = ggml_row_size((ggml_type) up_type, n_embd);
+    f.up_row = non_gated ? 0 : ggml_row_size((ggml_type) up_type, n_embd);
     f.d_row = ggml_row_size((ggml_type) d_type, n_ffk);
-    f.up_off = f.gu_row * (size_t) n_ff;
-    f.down_off = f.up_off + f.up_row * (size_t) n_ff;
+    f.up_off = non_gated ? 0 : f.gu_row * (size_t) n_ff;
+    f.down_off = non_gated ? (f.gu_row * (size_t) n_ff) : (f.up_off + f.up_row * (size_t) n_ff);
     f.bytes = f.down_off + f.d_row * (size_t) n_embd;
     // NVFP4 keeps its per-expert FP32 scales in a tail after down, so they move with the blob through every tier.
     // The scales cover all three projections: the two kinds cannot mix in one expert.
@@ -380,6 +399,15 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
 
 void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.non_gated) {
+        static const bool avx2_ng = cpu_avx2_ok();
+        if (avx2_ng && f.gu_type == GGML_TYPE_MXFP4 && mxfp4_256_fits((int) f.n_embd, (int) f.n_ff)) {
+            mxfp4_256_nongated_rows(blob, f.gu_row, (int) f.n_embd, f.clamped_relu2_limit, act, nt, ff, r0, r1);
+            return;
+        }
+        gu_rows_ggml_nongated(f, blob, act, nt, ff, r0, r1);
+        return;
+    }
     if (exl3_supported(f.gu_type)) {
         // no loader sets a softcap or limit on an EXL3 layer; the kernels have none, so this guards a caller bug
         if (f.gate_softcap > 0.f || f.up_softcap > 0.f || f.swiglu_limit > 0.f || f.gelu) {

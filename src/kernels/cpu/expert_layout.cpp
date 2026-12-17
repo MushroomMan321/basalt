@@ -177,6 +177,8 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
     L.offset.assign((size_t) n_layers, ~0ull);
     L.bytes.assign((size_t) n_layers, 0);
     L.max_blob = 0;
+    bool hdr_non_gated = false;
+    float hdr_clamped_relu2 = 0.f;
     std::string line;
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') {
@@ -197,13 +199,18 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
                 // caller passes, which is a compile-time default, so the header wins.
                 const size_t at = line.find("(n_expert ");
                 if (at != std::string::npos) L.n_expert = std::atoll(line.c_str() + at + 10);
+                if (L.version >= 8) {
+                    if (line.find("non_gated 1") != std::string::npos) hdr_non_gated = true;
+                    const size_t cr = line.find("clamped_relu2 ");
+                    if (cr != std::string::npos) hdr_clamped_relu2 = std::strtof(line.c_str() + cr + 14, nullptr);
+                }
             }
             continue;
         }
         std::istringstream ss(line);
         long long l = -1, gt = -1, dt = -1, ut = -1;
         unsigned long long off = 0, blob = 0;
-        // v7 adds the up rows' type as a sixth column
+        // v7 adds the up rows' type as a sixth column (-1 in v8 for non-gated 2-matrix blobs)
         if (!(ss >> l >> gt >> dt >> off >> blob) || l < 0 || l >= n_layers || (L.version >= 7 && !(ss >> ut))) {
             err = "expert layout: a malformed line: " + line;
             return false;
@@ -217,8 +224,10 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
             err = "expert layout: a type id out of range: " + line;
             return false;
         }
+        const bool is_non_gated = hdr_non_gated || (L.version >= 8 && ut < 0);
         NativeFmt f;
-        if (!native_fmt((int) gt, (int) dt, n_embd, n_ff, f, err, swiglu_limit, (int) ut)) return false;
+        if (!native_fmt((int) gt, (int) dt, n_embd, n_ff, f, err, swiglu_limit, (int) ut, is_non_gated, hdr_clamped_relu2))
+            return false;
         if (f.bytes != blob) {
             err = "expert layout: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
                   " B but its formats make " + std::to_string(f.bytes);

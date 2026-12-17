@@ -19,9 +19,9 @@ namespace basalt::kernels::cpu {
 /// activation is n_embd floats and can be larger: size a per-token row with `native_act_stride()`.
 inline constexpr size_t kNativeActBytes = 6144;
 /// The widest expert intermediate a native layer may have (the float buffers between gate/up and down).
-inline constexpr int kNativeMaxFF = 2304;
-/// Bytes of the largest down activation (2304 values as Q8_K: 9 x 292, or Q8_0 72 x 34; 640 as float, the EXL3 form).
-inline constexpr size_t kNativeHBytes = 3072;
+inline constexpr int kNativeMaxFF = 4096;
+/// Bytes of the largest down activation (4096 values as Q8_K: 16 x 292 = 4672, or Q8_0: 128 x 34 = 4352).
+inline constexpr size_t kNativeHBytes = 4672;
 /// `NativeFmt::gu_act` / `d_act` of a layer whose activation is the floats themselves (ggml F32).
 inline constexpr int kNativeActF32 = 0;
 
@@ -45,12 +45,15 @@ struct NativeFmt {
     float swiglu_limit = 0.f;           ///< > 0: gate capped at it and up clamped to +-it before the product
     float gate_softcap = 0.f, up_softcap = 0.f;   ///< > 0: the softcapped SwiGLU (swiglu.hpp); the caller sets them
     bool gelu = false;                  ///< the GELU gate (swiglu.hpp); the caller sets it
+    bool non_gated = false;             ///< true: 2-matrix blob [w1 | w2] with no up projection
+    float clamped_relu2_limit = 0.f;    ///< > 0: non-gated Clamped-ReLU^2 activation limit (swiglu.hpp)
 };
 
 /// Fills `f` for a layer (`swiglu_limit`: the model's SwiGLU limit, 0 for none; `up_type`: the up rows' type, -1 for
-/// gu_type's); false (with a reason) when there is no dot product for a type or gate and up need different activations.
+/// gu_type's unless `non_gated` is true); false (with a reason) when there is no dot product for a type or gate and up
+/// need different activations.
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err,
-                float swiglu_limit = 0.f, int up_type = -1);
+                float swiglu_limit = 0.f, int up_type = -1, bool non_gated = false, float clamped_relu2_limit = 0.f);
 
 /// The bytes between two tokens' activations where the loaded expert layout (expert_layout.hpp) decides them: kNativeActBytes,
 /// or the widest `act_bytes` of the layout's layers when that is more (EXL3), rounded up to 64.  Valid once the layout is loaded.

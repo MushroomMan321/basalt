@@ -30,6 +30,13 @@ void mxfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n,
     else mxfp4_256_gu_rows_base(blob, gu_row, up_off, n, glu, act, nt, ff, r0, r1);
 }
 
+void mxfp4_256_nongated_rows(const uint8_t* w1, size_t row_bytes, int n, float clamp_limit,
+                             const void* const* act, int nt, float* const* ff, int r0, int r1) {
+    static const bool vnni = cpu_avxvnni_ok();
+    if (vnni) mxfp4_256_nongated_rows_vnni(w1, row_bytes, n, clamp_limit, act, nt, ff, r0, r1);
+    else mxfp4_256_nongated_rows_base(w1, row_bytes, n, clamp_limit, act, nt, ff, r0, r1);
+}
+
 void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                          int r0, int r1) {
     static const bool vnni = cpu_avxvnni_ok();

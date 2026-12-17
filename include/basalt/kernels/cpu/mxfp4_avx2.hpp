@@ -18,6 +18,10 @@ bool mxfp4_256_fits(int n_embd, int n_ff) noexcept;
 void mxfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
                        const void* const* act, int nt, float* const* ff, int r0, int r1);
 
+/// Non-gated 2-matrix W1 rows: ff[t][r] = clamped_relu2(clamp_limit, w1_r . a[t]) for rows [r0, r1).
+void mxfp4_256_nongated_rows(const uint8_t* w1, size_t row_bytes, int n, float clamp_limit,
+                             const void* const* act, int nt, float* const* ff, int r0, int r1);
+
 /// out[t][r] = w_r . a[t] for rows [r0, r1).
 void mxfp4_256_down_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                          int r0, int r1);
@@ -27,6 +31,10 @@ void mxfp4_256_gu_rows_base(const uint8_t* blob, size_t gu_row, size_t up_off, i
                             const void* const* act, int nt, float* const* ff, int r0, int r1);
 void mxfp4_256_gu_rows_vnni(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const SwiGlu& glu,
                             const void* const* act, int nt, float* const* ff, int r0, int r1);
+void mxfp4_256_nongated_rows_base(const uint8_t* w1, size_t row_bytes, int n, float clamp_limit,
+                                  const void* const* act, int nt, float* const* ff, int r0, int r1);
+void mxfp4_256_nongated_rows_vnni(const uint8_t* w1, size_t row_bytes, int n, float clamp_limit,
+                                  const void* const* act, int nt, float* const* ff, int r0, int r1);
 void mxfp4_256_down_rows_base(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
                               float* const* out, int r0, int r1);
 void mxfp4_256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt,
@@ -37,11 +45,16 @@ void mxfp4_256_down_rows_vnni(const uint8_t* w, size_t row_bytes, int n, const v
 inline bool mxfp4_256_fits(int, int) noexcept { return false; }
 inline void mxfp4_256_gu_rows(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int, float* const*,
                               int, int) {}
+inline void mxfp4_256_nongated_rows(const uint8_t*, size_t, int, float, const void* const*, int, float* const*, int, int) {}
 inline void mxfp4_256_down_rows(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 inline void mxfp4_256_gu_rows_base(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,
                                    float* const*, int, int) {}
 inline void mxfp4_256_gu_rows_vnni(const uint8_t*, size_t, size_t, int, const SwiGlu&, const void* const*, int,
                                    float* const*, int, int) {}
+inline void mxfp4_256_nongated_rows_base(const uint8_t*, size_t, int, float, const void* const*, int, float* const*,
+                                         int, int) {}
+inline void mxfp4_256_nongated_rows_vnni(const uint8_t*, size_t, int, float, const void* const*, int, float* const*,
+                                         int, int) {}
 inline void mxfp4_256_down_rows_base(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 inline void mxfp4_256_down_rows_vnni(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 

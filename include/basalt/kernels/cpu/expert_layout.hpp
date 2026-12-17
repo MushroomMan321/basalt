@@ -70,6 +70,6 @@ bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t 
 /// The layout of a model with no routed experts (a dense model): `n_layers` layers, no expert, every blob 0 bytes, nothing native.
 void expert_layout_none(int64_t n_layers);
 /// The newest layout version this engine reads.
-inline constexpr int kExpertLayoutVersion = 7;   // v6: NVFP4 blobs end in a 16-byte scale tail; v7: up_type column
+inline constexpr int kExpertLayoutVersion = 8;   // v6: NVFP4 tail; v7: up_type column; v8: non_gated + clamped_relu2 header
 
 }  // namespace basalt::kernels::cpu
