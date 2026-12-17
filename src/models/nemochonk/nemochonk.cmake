@@ -1,0 +1,61 @@
+# src/models/nemochonk/nemochonk.cmake - NemoChonk-Nano-95B library, sm_120a/sm_121a kernels, and CPU tests.
+# Included from CMakeLists.txt under `if(BASALT_MODEL_NEMOCHONK)`.
+
+add_library(nemochonk_kernels STATIC
+    src/models/nemochonk/kernels/wide_residual.cu
+    src/models/nemochonk/kernels/gdp_rank3.cu
+    src/models/nemochonk/kernels/dsa_sparse_mqa.cu
+    src/models/nemochonk/kernels/latent_moe.cu
+)
+target_include_directories(nemochonk_kernels
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(nemochonk_kernels PUBLIC ${_gpu_runtime_target})
+
+add_library(model_nemochonk STATIC
+    src/models/nemochonk/adapter.cpp
+    src/models/nemochonk/pack.cpp
+    src/models/nemochonk/model.cpp
+    src/models/nemochonk/session.cpp
+    src/models/nemochonk/tokenizer/pretok_nemochonk.cpp
+)
+target_include_directories(model_nemochonk
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
+    PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer
+)
+target_link_libraries(model_nemochonk PUBLIC
+    model
+    tokenizer
+    nemochonk_kernels
+    expert_tier
+    kernels
+    kernels_cpu
+    core
+    ${_gpu_runtime_target}
+)
+
+if(BUILD_TESTING)
+    add_executable(nemochonk_pack_test
+        src/models/nemochonk/pack_test.cpp
+        src/models/nemochonk/pack.cpp
+        src/models/nemochonk/adapter.cpp
+        src/models/nemochonk/model.cpp
+        src/models/nemochonk/session.cpp
+        src/models/nemochonk/tokenizer/pretok_nemochonk.cpp
+    )
+    target_include_directories(nemochonk_pack_test
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer
+                ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(nemochonk_pack_test PRIVATE model tokenizer model_file platform kernels_cpu)
+    basalt_cpu_test(NAME nemochonk_pack_test COMMAND nemochonk_pack_test)
+
+    add_executable(nemochonk_cpu_offload_oracle_test
+        src/models/nemochonk/cpu_offload_oracle_test.cpp
+    )
+    target_include_directories(nemochonk_cpu_offload_oracle_test
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(nemochonk_cpu_offload_oracle_test PRIVATE kernels_cpu platform)
+    basalt_cpu_test(NAME nemochonk_cpu_offload_oracle_test COMMAND nemochonk_cpu_offload_oracle_test)
+endif()

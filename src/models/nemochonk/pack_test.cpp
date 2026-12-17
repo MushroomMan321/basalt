@@ -1,0 +1,141 @@
+// src/models/nemochonk/pack_test.cpp - CPU unit tests for NemoChonk hybrid pattern, v8 non-gated layout,
+// CLI flags, adaptive MTP depth gate, and Tekken v15 pre-tokenizer.
+#include "basalt/kernels/cpu/expert_layout.hpp"
+#include "basalt/kernels/cpu/native_expert.hpp"
+#include "basalt/model/flags.hpp"
+#include "models/nemochonk/adapter.hpp"
+#include "models/nemochonk/meta.hpp"
+#include "models/nemochonk/options.hpp"
+#include "models/nemochonk/pack.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+#define CHECK(cond)                                                                         \
+    do {                                                                                    \
+        if (!(cond)) {                                                                      \
+            std::fprintf(stderr, "CHECK FAILED (%s:%d): %s\n", __FILE__, __LINE__, #cond);  \
+            std::exit(1);                                                                   \
+        }                                                                                   \
+    } while (0)
+
+using namespace basalt::models::nemochonk;
+
+static void test_hybrid_pattern() {
+    const std::string pat = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
+    std::vector<BlockSpec> blocks;
+    std::string err;
+    CHECK(parse_hybrid_pattern(pat, blocks, err));
+    CHECK(blocks.size() == 40);
+
+    int n_gdp = 0, n_dsa = 0, n_dense = 0, n_moe = 0, n_none = 0;
+    for (const BlockSpec& b : blocks) {
+        if (b.mixer == MixerKind::Gdp) ++n_gdp;
+        else ++n_dsa;
+        if (b.ffn == FfnKind::Dense) ++n_dense;
+        else if (b.ffn == FfnKind::Moe) ++n_moe;
+        else ++n_none;
+    }
+    CHECK(n_gdp == 32 && n_dsa == 8);
+    CHECK(n_dense == 4 && n_moe == 28 && n_none == 8);
+    CHECK(blocks[0].mixer == MixerKind::Gdp && blocks[0].ffn == FfnKind::Dense && blocks[0].dense_ffn_slot == 1);
+    CHECK(blocks[3].mixer == MixerKind::Dsa && blocks[3].ffn == FfnKind::Moe && blocks[3].mixer_slot == 5);
+}
+
+static void test_v8_nongated_expert_layout() {
+    using namespace basalt::kernels::cpu;
+    NativeFmt f;
+    std::string err;
+    CHECK(native_fmt(39, 39, 768, 4096, f, err, 0.f, -1, true, 16.0f));
+    CHECK(f.non_gated);
+    CHECK(f.clamped_relu2_limit == 16.0f);
+    CHECK(f.up_off == 0 && f.up_row == 0);
+    CHECK(f.down_off == 4096ull * 24ull * 17ull);
+    CHECK(f.bytes == 3342336ull);
+
+    const std::string text =
+        "# experts v8: layer gu_type d_type offset blob_bytes up_type "
+        "(n_expert 2, total 6684672, non_gated 1, clamped_relu2 16.0)\n"
+        "0 39 39 0 3342336 -1\n";
+    CHECK(expert_layout_load_text(text, 1, 2, err, 768, 4096));
+    CHECK(expert_layout().version == 8);
+    CHECK(expert_layout().fmt[0].non_gated);
+    CHECK(expert_layout().fmt[0].clamped_relu2_limit == 16.0f);
+    CHECK(expert_layout().blob_bytes(0) == 3342336ull);
+}
+
+static void test_adapter_flags() {
+    auto ad = make_adapter();
+    CHECK(std::string(ad->arch()) == "nemochonk");
+    auto opts_base = ad->make_options();
+    auto* opts = dynamic_cast<NemoChonkOptions*>(opts_base.get());
+    CHECK(opts != nullptr);
+
+    const char* argv_raw[] = {
+        "basalt",
+        "--draft-lm-head", "q80-screen",
+        "--shortcut-moe-overlap",
+        "--mtp-depth", "3",
+        "--suffix-draft", "3",
+        "--mtp-adaptive",
+        "--pack-mxfp8-on-load",
+        "--vision", "cpu-stage",
+        "--prefix-cache",
+    };
+    const int argc = static_cast<int>(sizeof(argv_raw) / sizeof(argv_raw[0]));
+    std::vector<char*> argv(argc);
+    for (int i = 0; i < argc; ++i) argv[i] = const_cast<char*>(argv_raw[i]);
+
+    for (int i = 1; i < argc; ++i) {
+        int code = 0;
+        basalt::model::FlagArgs fa(argc, argv.data(), i);
+        CHECK(ad->parse_flag(argv[i], fa, *opts_base, code));
+        CHECK(code == 0);
+    }
+    CHECK(!ad->finish_flags(*opts_base).has_value());
+    CHECK(opts->draft_lm_head == DraftLmHeadMode::Q80Screen);
+    CHECK(opts->shortcut_moe_overlap == true);
+    CHECK(opts->mtp_depth == 3);
+    CHECK(opts->suffix_draft == 3);
+    CHECK(opts->mtp_adaptive == true);
+    CHECK(opts->pack_mxfp8_on_load == true);
+    CHECK(opts->vision_mode == VisionMode::CpuStage);
+    CHECK(opts->vision == true);
+    CHECK(opts->prefix_cache == true);
+    CHECK(opts->spec == 4);
+
+    // Adaptive MTP hit-rate gate invariants (never slower than plain on low hit rates)
+    CHECK(adaptive_mtp_depth(3, 0.95, true) == 3);
+    CHECK(adaptive_mtp_depth(3, 0.65, true) == 3);
+    CHECK(adaptive_mtp_depth(3, 0.50, true) == 2);
+    CHECK(adaptive_mtp_depth(3, 0.40, true) == 1);
+    CHECK(adaptive_mtp_depth(3, 0.25, true) == 0);
+    CHECK(adaptive_mtp_depth(3, 0.25, false) == 3);
+}
+
+static void test_pretok_nemochonk() {
+    const std::string sample = "Hello, world! 1234567\ndef f(x): return x + 1\n";
+    std::vector<size_t> ends;
+    pretok_nemochonk(sample.data(), sample.size(), ends);
+    CHECK(!ends.empty());
+    CHECK(ends.back() == sample.size());
+    size_t prev = 0;
+    std::string rebuilt;
+    for (size_t e : ends) {
+        CHECK(e > prev && e <= sample.size());
+        rebuilt.append(sample, prev, e - prev);
+        prev = e;
+    }
+    CHECK(rebuilt == sample);
+}
+
+int main() {
+    test_hybrid_pattern();
+    test_v8_nongated_expert_layout();
+    test_adapter_flags();
+    test_pretok_nemochonk();
+    std::printf("nemochonk_pack_test: ALL PASSED\n");
+    return 0;
+}

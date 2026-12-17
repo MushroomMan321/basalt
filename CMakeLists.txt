@@ -157,7 +157,7 @@ target_link_libraries(artifact INTERFACE platform warnings)
 add_library(model STATIC src/model/registry.cpp src/model/rope_flags.cpp src/model/route_flags.cpp src/model/start.cpp src/model/batch_check.cpp src/model/gpu_check.cpp src/model/multi_gpu.cpp src/model/stage_tuner.cpp src/model/peer_hooks.cpp src/model/split_hooks.cpp)
 target_compile_definitions(model PRIVATE BASALT_KNOWN_MODELS="${_basalt_known}" BASALT_BUILT_MODELS="${_basalt_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(model PUBLIC artifact warnings)
+target_link_libraries(model PUBLIC artifact core warnings)
 
 if(BASALT_MODEL_QWEN4EXP)
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/flags.cpp
@@ -298,6 +298,10 @@ endif()
 
 if(BASALT_MODEL_ERNIE55)
   include(src/models/ernie55/ernie55.cmake)
+endif()
+
+if(BASALT_MODEL_NEMOCHONK)
+  include(src/models/nemochonk/nemochonk.cmake)
 endif()
 
 if(BASALT_MODEL_INKLING2)
