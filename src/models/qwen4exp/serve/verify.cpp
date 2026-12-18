@@ -178,7 +178,10 @@ int QfnEngine::init_verify() {
         ver_max_t = std::clamp(df2_t, ver_max_t, basalt::kernels::kVerifyMaxT);
     }
     if (dfly_qsa_on && o.batch > 0) {
-        const double def_cap = (o.batch > 8) ? 40.0 : (double) basalt::kernels::kVerifyMaxT;
+        const int dev_sms = basalt::kernels::dfly2_qsa_device_sm_count();
+        const double def_cap = (dev_sms > 0 && dev_sms <= 96 && o.batch >= 8)
+            ? 16.0
+            : ((o.batch > 8) ? 40.0 : (double) basalt::kernels::kVerifyMaxT);
         const int cap_t = (int) basalt::core::exp_flag("dfly2_max_t", def_cap);
         const int want_t = std::min(o.batch * o.spec, cap_t);
         ver_max_t = std::clamp(want_t, ver_max_t, basalt::kernels::kVerifyMaxT);

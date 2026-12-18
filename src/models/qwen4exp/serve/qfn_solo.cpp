@@ -103,6 +103,63 @@ bool QfnEngine::dfly_capture_row(int b, int ver_row, int64_t committed_pos, std:
                                                          sel_rows, committed_pos, ver.stream(), e);
 }
 
+bool QfnEngine::dfly_capture_rows_batch(const int* bs, const int* ver_rows, const int64_t* committed_pos, int count,
+                                        std::string& e) {
+    if (!dfly_qsa_on || count <= 0) return true;
+    if (count == 1) return dfly_capture_row(bs[0], ver_rows[0], committed_pos[0], e);
+    const float* hm = ver.head_mixed();
+    if (hm == nullptr) {
+        e = "qwen4exp dfly2-qsa: verifier head_mixed is null";
+        return false;
+    }
+    const int64_t cap = ver.dfly_qsa_sel_cap();
+    const int32_t* sel_base[kDflyQsaLayers] = {};
+    for (int i = 0; i < kDflyQsaLayers; ++i) {
+        sel_base[i] = ver.dfly_qsa_sel_tap(i);
+        if (sel_base[i] == nullptr) {
+            e = "qwen4exp dfly2-qsa: verifier sel tap missing";
+            return false;
+        }
+    }
+    const basalt::core::OnDevice on(0);
+    basalt::kernels::DflyQsaCaptureBatchArgs args{};
+    args.src_hidden_base = hm;
+    for (int i = 0; i < kDflyQsaLayers; ++i) args.sel_base[i] = sel_base[i];
+    args.E = (int) g.n_embd;
+    args.cap = (int) cap;
+    for (int i = 0; i < count; ++i) {
+        const int b = bs[i];
+        if ((size_t) b >= dfly_qsa_slots.size()) continue;
+        float* dst_h = nullptr;
+        int32_t* dst_s = nullptr;
+        int width = 0;
+        if (!dfly_qsa_slots[(size_t) b].prepare_batch_capture(committed_pos[i], dst_h, dst_s, width)) continue;
+        const int slot = args.count++;
+        args.dst_hidden[slot] = dst_h;
+        args.dst_sel[slot] = dst_s;
+        args.ver_row[slot] = ver_rows[i];
+        args.width[slot] = width;
+        if (args.count == basalt::kernels::DflyQsaCaptureBatchArgs::kMaxItems) {
+            try {
+                basalt::kernels::dfly2_qsa_capture_rows_batch(args, ver.stream());
+            } catch (const std::exception& ex) {
+                e = ex.what();
+                return false;
+            }
+            args.count = 0;
+        }
+    }
+    if (args.count > 0) {
+        try {
+            basalt::kernels::dfly2_qsa_capture_rows_batch(args, ver.stream());
+        } catch (const std::exception& ex) {
+            e = ex.what();
+            return false;
+        }
+    }
+    return true;
+}
+
 void QfnEngine::dfly_invalidate_slot(int b) {
     if (!dfly_qsa_on) return;
     if (dfly_stream_ != nullptr) {
@@ -488,6 +545,7 @@ Result QfnEngine::solo_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
         std::string e;
         if (!dfly_qsa_runner.draft_end(ids, conf, max_n, n, dfly_stream_, e))
             return {Status::Error, e};
+        if (conf != nullptr && n > 0) std::copy(conf, conf + std::min(n, basalt::core::kMtpChainMax), solo_conf_);
         // draft_end synchronized dfly_stream_: all DFly2 reads are complete.
         dfly_done_armed_ = false;
         return {};

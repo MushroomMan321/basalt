@@ -486,7 +486,7 @@ __global__ void __launch_bounds__(32 * RG) gdn_commit_layers_seg_kernel(GdnCommi
     a.state_stride = s.state_stride; a.h_stride = s.h_stride; a.gb_stride = s.gb_stride;
     a.C = s.C; a.h_k = s.h_k; a.h_v = s.h_v; a.n_layers = s.n_layers;
     a.conv_only = s.single_in_place != 0 && r.n == 1;
-    commit_layers_body<kVerifySegMaxT>(a, n, conv_blocks);
+    commit_layers_body<kVerifySegMaxT, true>(a, n, conv_blocks);
 }
 
 // n tokens from `state` (written back when `write`); SILU: the output gate is silu(z), else sigmoid(z)

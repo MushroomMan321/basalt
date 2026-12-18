@@ -633,6 +633,24 @@ void test_nvfp4_packing_accounting_and_dispatch() {
     check(r_c16_lo.max_drafts == 3 && std::fabs(r_c16_lo.cum_clip - (-0.14f)) < 1e-5f,
           "regime c>=8 low-tau selects k=3 rc=0.14");
 
+    // Correlated prefix survival: slots 0..2 exact, deep tail (j >= 3, S_{j-1} >= 0.55) lifts strong prefixes monotonically.
+    const float s0_hi = basalt::kernels::dfly2_qsa_corr_surv_step(1.0f, 0.9f, 0);
+    const float s1_hi = basalt::kernels::dfly2_qsa_corr_surv_step(s0_hi, 0.9f, 1);
+    const float s2_hi = basalt::kernels::dfly2_qsa_corr_surv_step(s1_hi, 0.8f, 2);
+    const float s3_hi = basalt::kernels::dfly2_qsa_corr_surv_step(s2_hi, 0.6f, 3);
+    const float exp_s2 = 0.9f * 0.9f * 0.8f;
+    const float exp_s3 = exp_s2 * (0.6f + basalt::kernels::kDflyQsaCorrSurvAlpha * 0.4f * exp_s2);
+    check(std::fabs(s0_hi - 0.9f) < 1e-6f && std::fabs(s1_hi - 0.81f) < 1e-6f &&
+          std::fabs(s2_hi - exp_s2) < 1e-6f && std::fabs(s3_hi - exp_s3) < 1e-6f &&
+          s3_hi <= s2_hi && s3_hi > exp_s2 * 0.6f,
+          "correlated prefix survival preserves slots 0..2 exact and lifts high-survival deep tail (j>=3) monotonically");
+    const float s0_lo = basalt::kernels::dfly2_qsa_corr_surv_step(1.0f, 0.4f, 0);
+    const float s1_lo = basalt::kernels::dfly2_qsa_corr_surv_step(s0_lo, 0.5f, 1);
+    const float s2_lo = basalt::kernels::dfly2_qsa_corr_surv_step(s1_lo, 0.5f, 2);
+    const float s3_lo = basalt::kernels::dfly2_qsa_corr_surv_step(s2_lo, 0.5f, 3);
+    check(std::fabs(s3_lo - (0.4f * 0.5f * 0.5f * 0.5f)) < 1e-6f,
+          "correlated prefix survival keeps low-survival prefixes strictly unlifted (exact pruning)");
+
     // 2. Shape eligibility: nvfp4p::fits (rows%128==0, K%64==0) + wgemm NVFP4 chunk (K%256==0)
     check(dfly2_qsa_nvfp4_shape_supported(DflyQsaSpec{"layers.0.self_attn.q_proj.weight", {8192, 2048}, false, false}),
           "q_proj [8192,2048] is NVFP4 eligible");
@@ -751,6 +769,40 @@ void test_nvfp4_packing_accounting_and_dispatch() {
           "DFLY2_LINEAR_DISPATCH JSON line serializes exact trunk/head NVFP4 launch & matrix counts");
 }
 
+void test_regime_policy_sm_aware() {
+    // Solo regime: identical across narrow and wide SM counts (keeps proven expected-rate schedule).
+    const auto c1_def = dfly2_qsa_regime_policy(1, 8192, 2.4f, 4);
+    const auto c1_narrow = dfly2_qsa_regime_policy(1, 8192, 2.4f, 4, 82);
+    const auto c1_wide = dfly2_qsa_regime_policy(1, 8192, 2.4f, 4, 188);
+    check(c1_def.max_drafts == kDflyQsaDrafts && c1_narrow.max_drafts == kDflyQsaDrafts &&
+          c1_wide.max_drafts == kDflyQsaDrafts &&
+          std::fabs(c1_narrow.cum_clip - c1_def.cum_clip) < 1e-6f &&
+          std::fabs(c1_wide.cum_clip - c1_def.cum_clip) < 1e-6f,
+          "regime policy c=1 keeps identical max_drafts and cum_clip across SM counts");
+
+    // Medium batch (c=4): preserves 4 drafts across narrow and wide SM counts.
+    const auto c4_narrow = dfly2_qsa_regime_policy(4, 8192, 2.4f, 4, 82);
+    const auto c4_wide = dfly2_qsa_regime_policy(4, 8192, 2.4f, 4, 188);
+    check(c4_narrow.max_drafts == 4 && c4_wide.max_drafts == 4 &&
+          std::fabs(c4_narrow.cum_clip - c4_wide.cum_clip) < 1e-6f,
+          "regime policy c=4 preserves 4 drafts and matching cum_clip");
+
+    // Large batch (c=8): narrow SM (<= 96) caps max_drafts to 2; wide SM (> 96) adapts by tau_ema.
+    const auto c8_def = dfly2_qsa_regime_policy(8, 8192, 2.4f, 4);
+    const auto c8_narrow = dfly2_qsa_regime_policy(8, 8192, 2.4f, 4, 82);
+    const auto c8_boundary = dfly2_qsa_regime_policy(8, 8192, 2.4f, 4, 96);
+    const auto c8_wide_mid = dfly2_qsa_regime_policy(8, 8192, 1.92f, 12, 188);
+    const auto c8_wide_hi = dfly2_qsa_regime_policy(8, 8192, 2.08f, 12, 188);
+    const auto c8_wide_lo = dfly2_qsa_regime_policy(8, 8193, 1.60f, 12, 188);
+    const auto c8_wide_probe = dfly2_qsa_regime_policy(8, 8192, 1.60f, 12, 188);
+    const auto c16_wide = dfly2_qsa_regime_policy(16, 8192, 1.82f, 12, 188);
+    check(c8_def.max_drafts == 3 && c8_wide_mid.max_drafts == 3 &&
+          c8_narrow.max_drafts == 2 && c8_boundary.max_drafts == 2 &&
+          c8_wide_hi.max_drafts == 4 && c8_wide_lo.max_drafts == 0 &&
+          c8_wide_probe.max_drafts == 2 && c16_wide.max_drafts == 3,
+          "regime policy c=8 adapts on wide SM (>96: lo=0/probe2, mid=3, hi=4), caps narrow SM to 2, keeps c=16 at 3");
+}
+
 }  // namespace
 
 int main() {
@@ -791,6 +843,7 @@ int main() {
     test_parity_prefill_proof();
     test_trunk_dispatch_and_fallback_accounting();
     test_nvfp4_packing_accounting_and_dispatch();
+    test_regime_policy_sm_aware();
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

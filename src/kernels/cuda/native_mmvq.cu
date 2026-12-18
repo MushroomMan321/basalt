@@ -1511,6 +1511,9 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         if (launch_q6_k_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
     }
     const dim3 threads(WARP, WARPS);
+    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+        if (n_in / F::DIV >= F::BPI && launch_q80_mma(weights, x_q8_1, y, n_in, n_out, NCOLS, s)) return;
+    }
     // Q8_0 at 2-3 columns in the one-row layout: the weights loaded before the wait, as at one column (4+ columns
     // measured slower: the preloaded words cost occupancy where the activation loads bind)
     if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS <= 3) {
@@ -1519,9 +1522,6 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
                        n_out);
             return;
         }
-    }
-    if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>> && NCOLS >= 4) {
-        if (n_in / F::DIV >= F::BPI && launch_q80_mma(weights, x_q8_1, y, n_in, n_out, NCOLS, s)) return;
     }
     if (n_in / F::DIV < F::BPI) {
         constexpr int ROWS = 2;
@@ -2092,6 +2092,121 @@ __global__ void __launch_bounds__(256, 2) native_q80_mma_v8_2048_kernel(const Q8
     q80_mma_v8_2048_body(w, x, y, n_out, ncols, int(blockIdx.x));
 }
 
+// 0-ULP bit-exact 2048-wide Q8_0 MMA for ncols = 1..8 on sm_120: stages all 16 rows (34,816 B) into
+// shared memory via 16B coalesced cp.async.cg before pdl_wait, unpacks via 32-bit aligned funnelshift,
+// and reuses the same shared buffer for the exact 4-warp butterfly reduction (2 CTAs/SM, <=128 regs, 0 spills).
+__device__ __forceinline__ void q80_load_smem_funnel(const uint8_t* blk, int t, bool odd, int& a0, int& a2, float& d) {
+    d = __half2float(*reinterpret_cast<const __half*>(blk));
+    if (odd) {
+        const uint32_t* q = reinterpret_cast<const uint32_t*>(blk + 2);
+        a0 = (int) q[t];
+        a2 = (int) q[4 + t];
+    } else {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(blk);
+        a0 = (int) __funnelshift_r(p[t], p[t + 1], 16);
+        a2 = (int) __funnelshift_r(p[4 + t], p[5 + t], 16);
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) native_q80_mma_cpasync_2048_kernel(const Q80Block* __restrict__ w,
+                                                                             const Q81Block* __restrict__ x,
+                                                                             float* __restrict__ y,
+                                                                             int n_out, int ncols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NB = 64;
+    constexpr int ROW_B = NB * 34;     // 2176 B = 136 * 16 B
+    constexpr int ROW_V4 = ROW_B / 16; // 136
+    constexpr int TILE_V4 = 16 * ROW_V4;
+    __shared__ alignas(16) uint8_t sm_w[16 * ROW_B];
+
+    const int tid = int(threadIdx.x), wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int row0 = int(blockIdx.x) * 16;
+    const uint8_t* w_base = reinterpret_cast<const uint8_t*>(w);
+    const int max_r = n_out - 1;
+#pragma unroll 1
+    for (int idx = tid; idx < TILE_V4; idx += 256) {
+        const int r = idx / ROW_V4;
+        const int c16 = idx - r * ROW_V4;
+        const int gr = min(row0 + r, max_r);
+        const uint32_t sa = static_cast<uint32_t>(__cvta_generic_to_shared(sm_w + (size_t) idx * 16));
+        const void* gp = w_base + (size_t) gr * ROW_B + (size_t) c16 * 16;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(sa), "l"(gp));
+    }
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+    pdl_launch_dependents();
+    pdl_wait();
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+    __syncthreads();
+
+    const uint8_t* sw_a = sm_w + (size_t) g * ROW_B;
+    const uint8_t* sw_b = sm_w + (size_t) (g + 8) * ROW_B;
+    const Q81Block* xg = x + (size_t) min(g, ncols - 1) * NB;
+    const Q81Block* xc0 = x + (size_t) min(2 * t, ncols - 1) * NB;
+    const Q81Block* xc1 = x + (size_t) min(2 * t + 1, ncols - 1) * NB;
+    const bool lo = t < 2;
+    const bool wp_odd = (wp & 1) != 0;
+
+    float v[4][4];
+#pragma unroll
+    for (int yy = 0; yy < 4; ++yy) {
+        float acc[4][4] = {};
+        const int c = 8 * yy + wp;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int kbx = c + 32 * j;
+            int a0, a1, a2, a3;
+            float da, db;
+            q80_load_smem_funnel(sw_a + (size_t) kbx * 34, t, wp_odd, a0, a2, da);
+            q80_load_smem_funnel(sw_b + (size_t) kbx * 34, t, wp_odd, a1, a3, db);
+            const uint32_t b0 = g < ncols ? (uint32_t) reinterpret_cast<const int*>(xg[kbx].qs)[t] : 0u;
+            const uint32_t b1 = g < ncols ? (uint32_t) reinterpret_cast<const int*>(xg[kbx].qs)[4 + t] : 0u;
+            const float dx0 = __low2float(xc0[kbx].ds), dx1 = __low2float(xc1[kbx].ds);
+#pragma unroll
+            for (int grp = 0; grp < 4; ++grp) {
+                const bool mine = (grp & 1) ? !lo : lo, hi = grp >= 2;
+                const uint32_t m0 = mine && !hi ? (uint32_t) a0 : 0u, m1 = mine && !hi ? (uint32_t) a1 : 0u;
+                const uint32_t m2 = mine && hi ? (uint32_t) a2 : 0u, m3 = mine && hi ? (uint32_t) a3 : 0u;
+                int si[4];
+                qm_mma(si, m0, m1, m2, m3, b0, b1);
+                acc[grp][0] += da * dx0 * float(si[0]);
+                acc[grp][1] += da * dx1 * float(si[1]);
+                acc[grp][2] += db * dx0 * float(si[2]);
+                acc[grp][3] += db * dx1 * float(si[3]);
+            }
+        }
+#pragma unroll
+        for (int a = 0; a < 4; ++a)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) v[a][q] = yy == 0 ? acc[a][q] : v[a][q] + acc[a][q];
+    }
+    __syncthreads();
+    float* s_part = reinterpret_cast<float*>(sm_w);
+#pragma unroll
+    for (int grp = 0; grp < 4; ++grp)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int row = g + 8 * (q >> 1), col = 2 * t + (q & 1);
+            s_part[(col * 16 + row) * 33 + 4 * wp + grp] = v[grp][q];
+        }
+    __syncthreads();
+    if (tid < 16 * ncols) {
+        const int row = tid % 16, col = tid / 16;
+        const float* p = s_part + (col * 16 + row) * 33;
+        float r16[16], r8[8], r4[4];
+#pragma unroll
+        for (int L = 0; L < 16; ++L) r16[L] = p[L] + p[L + 16];
+#pragma unroll
+        for (int L = 0; L < 8; ++L) r8[L] = r16[L] + r16[L + 8];
+#pragma unroll
+        for (int L = 0; L < 4; ++L) r4[L] = r8[L] + r8[L + 4];
+        const float r2a = r4[0] + r4[2], r2b = r4[1] + r4[3];
+        if (row0 + row < n_out) y[(size_t) col * n_out + row0 + row] = r2a + r2b;
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
 // The 2048-wide head has exactly two K blocks per reference lane. Cache their
 // weight fragments in registers and reuse them across every eight-column tile.
 constexpr int Q80_WIDE_N_IN = 2048;
@@ -2415,7 +2530,7 @@ __global__ void __launch_bounds__(256, 2) native_q80_mma_wide_unmasked_kernel(
 }
 
 static bool native_q80_unmasked_mma_on() {
-    return basalt::core::exp_flag("native_q80_unmasked_mma", 0.0) != 0.0;
+    return basalt::core::exp_flag("native_q80_unmasked_mma", mmvq_is_sm121() ? 0.0 : 1.0) != 0.0;
 }
 
 static void launch_q80_mma_wide_unmasked(const Q80Block* w, const Q81Block* x, float* y,
@@ -2441,9 +2556,16 @@ __global__ void __launch_bounds__(256) native_q80_mma_seg_kernel(const Q80Block*
 }
 
 bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, cudaStream_t s) {
+    if (mmvq_mma_sms() == 0) return false;
+    if (!mmvq_is_sm121() && n_in == 2048 && n_out >= 65536 && ncols >= 1 && ncols <= 8 &&
+        (reinterpret_cast<std::uintptr_t>(weights) & 15u) == 0u) {
+        launch_pdl(native_q80_mma_cpasync_2048_kernel, dim3(unsigned((n_out + 15) / 16)), dim3(256), 0, s,
+                   static_cast<const Q80Block*>(weights), static_cast<const Q81Block*>(x_q8_1), y, n_out, ncols);
+        return true;
+    }
     // a head-sized product (many blocks of 16 rows) from 4 columns, others from 7 (narrow dense products lose at 4-6
     // columns, where 16-row blocks at two a SM hide less latency)
-    if (mmvq_mma_sms() == 0 || ncols < (n_out >= 65536 ? 4 : 7)) return false;
+    if (ncols < (n_out >= 65536 ? 4 : 7)) return false;
     if (mmvq_is_sm121() && n_in == 2048 && n_out >= 65536 && ncols >= 4 && ncols <= 8 &&
         (reinterpret_cast<std::uintptr_t>(weights) & 31u) == 0u) {
         launch_pdl(native_q80_mma_v8_2048_kernel, dim3(unsigned((n_out + 15) / 16)), dim3(256), 0, s,
@@ -2513,6 +2635,12 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* w = static_cast<const Weight*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+    if constexpr (std::is_same_v<Weight, Q80Block>) {
+        if (launch_q80_mma(weights, x_q8_1, y, n_in, n_out, 1, s)) {
+            launch_check();
+            return;
+        }
+    }
     const dim3 threads(WARP, WARPS);
     if (n_in / 32 < 2 * WARPS * WARP / Qi) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);

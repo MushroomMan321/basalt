@@ -63,16 +63,17 @@ __global__ void __launch_bounds__(128) q80_screen_score_kernel(const uint4* __re
                                                                const px::X81* __restrict__ x, int n_rows,
                                                                float2* __restrict__ cand, float2* __restrict__ part) {
     __shared__ px::ScoreShared<N_IN> sh;
-    px::score_tile<N_IN, false, CACHE_L2>(sh, (int) blockIdx.x, wq, sc, x, n_rows, nullptr, cand, part);
+    px::score_tile<N_IN, false, CACHE_L2, false>(sh, (int) blockIdx.x, wq, sc, x, n_rows, nullptr, cand, part);
 }
 
-// Batched 2-bit screen scoring for small batches (B <= 8): loads each weight word once across B streams in registers.
+// Batched 2-bit screen scoring for small batches (B <= 8): 256 threads = 8 warps with 2-batch interleaved DP4A ILP,
+// pre-scaled xs, single-step weight prefetch, and 8-warp parallel reduction (all B <= 8 reduced in one pass).
 template <int N_IN, int B_MAX, bool CACHE_L2>
 __device__ __forceinline__ void q80_screen_score_batch_stage(int tile, const uint4* __restrict__ wq,
                                                              const uint32_t* __restrict__ sc,
                                                              const px::X81* __restrict__ x, int B, int n_rows,
                                                              int n_tiles, float2* __restrict__ cand) {
-    constexpr int kNw4 = px::nw4(N_IN), kNW = kNw4 / 4, kNB = N_IN / 32;
+    constexpr int kNw4 = px::nw4(N_IN), kNW = kNw4 / 8, kNB = N_IN / 32;
     extern __shared__ __align__(16) uint8_t sm_raw[];
     int* xi = reinterpret_cast<int*>(sm_raw);                         // [B][N_IN / 4]
     float* xs = reinterpret_cast<float*>(xi + B * (N_IN / 4));        // [B][kNB]
@@ -80,18 +81,18 @@ __device__ __forceinline__ void q80_screen_score_batch_stage(int tile, const uin
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const size_t base = ((size_t) tile * kNw4 + warp * kNW) * 32 + lane;
-    const uint4 w0 = CACHE_L2 ? __ldg(wq + base) : __ldcs(wq + base);
-    const uint32_t s0 = CACHE_L2 ? __ldg(sc + base) : __ldcs(sc + base);
+    uint4 w_cur = CACHE_L2 ? __ldg(wq + base) : __ldcs(wq + base);
+    uint32_t s_cur = CACHE_L2 ? __ldg(sc + base) : __ldcs(sc + base);
 
     pdl_wait();
     const int total_xi = B * (N_IN / 4);
-    for (int i = tid; i < total_xi; i += 128) {
+    for (int i = tid; i < total_xi; i += 256) {
         const int b = i / (N_IN / 4);
         const int loc = i - b * (N_IN / 4);
         xi[i] = reinterpret_cast<const int*>(x[b * kNB + (loc >> 3)].qs)[loc & 7];
     }
     const int total_nb = B * kNB;
-    for (int i = tid; i < total_nb; i += 128) {
+    for (int i = tid; i < total_nb; i += 256) {
         const int b = i / kNB;
         const int g = i - b * kNB;
         const int* q = reinterpret_cast<const int*>(x[b * kNB + g].qs);
@@ -100,7 +101,7 @@ __device__ __forceinline__ void q80_screen_score_batch_stage(int tile, const uin
         for (int k = 0; k < 8; ++k) sum = DP4A(0x01010101, q[k], sum);
         const float d8 = __low2float(x[b * kNB + g].ds);
         xdd[i] = d8;
-        xs[i] = d8 * (float) sum;
+        xs[i] = -1.5f * d8 * (float) sum;
     }
     __syncthreads();
 
@@ -110,10 +111,16 @@ __device__ __forceinline__ void q80_screen_score_batch_stage(int tile, const uin
 
 #pragma unroll 1
     for (int j = 0; j < kNW; ++j) {
-        const uint4 w = (j == 0) ? w0 : (CACHE_L2 ? __ldg(wq + base + (size_t) j * 32) : __ldcs(wq + base + (size_t) j * 32));
-        const uint32_t s = (j == 0) ? s0 : (CACHE_L2 ? __ldg(sc + base + (size_t) j * 32) : __ldcs(sc + base + (size_t) j * 32));
+        uint4 w_nxt;
+        uint32_t s_nxt;
+        if (j + 1 < kNW) {
+            w_nxt = CACHE_L2 ? __ldg(wq + base + (size_t) (j + 1) * 32) : __ldcs(wq + base + (size_t) (j + 1) * 32);
+            s_nxt = CACHE_L2 ? __ldg(sc + base + (size_t) (j + 1) * 32) : __ldcs(sc + base + (size_t) (j + 1) * 32);
+        }
         const int w4 = warp * kNW + j;
-        const uint32_t ww[4] = {w.x, w.y, w.z, w.w};
+        const uint32_t ww[4] = {w_cur.x, w_cur.y, w_cur.z, w_cur.w};
+        const float2 sg2 = __half22float2(*reinterpret_cast<const __half2*>(&s_cur));
+        const float sg_arr[2] = {sg2.x, sg2.y};
 
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -128,43 +135,64 @@ __device__ __forceinline__ void q80_screen_score_batch_stage(int tile, const uin
             const int n1 = (int) ((vb >> 2) & 0x03030303u);
             const int n2 = (int) ((vb >> 4) & 0x03030303u);
             const int n3 = (int) ((vb >> 6) & 0x03030303u);
-            const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (s >> 16) : (s & 0xffff))));
+            const float sg = sg_arr[h];
 
 #pragma unroll
-            for (int b = 0; b < B_MAX; ++b) {
-                if (b >= B) break;
-                const int xoff = b * (N_IN / 4) + (g << 3);
-                const int4 xa = *reinterpret_cast<const int4*>(&xi[xoff]);
-                const int4 xb = *reinterpret_cast<const int4*>(&xi[xoff + 4]);
-                int P = 0;
-                P = DP4A(m0, xa.x, P);
-                P = DP4A(m1, xa.y, P);
-                P = DP4A(m2, xa.z, P);
-                P = DP4A(m3, xa.w, P);
-                P = DP4A(n0, xb.x, P);
-                P = DP4A(n1, xb.y, P);
-                P = DP4A(n2, xb.z, P);
-                P = DP4A(n3, xb.w, P);
-                const int bg = b * kNB + g;
-                acc[b] += sg * (xdd[bg] * (float) P - 1.5f * xs[bg]);
+            for (int b = 0; b < B_MAX; b += 2) {
+                if (b + 1 < B) {
+                    const int xo0 = b * (N_IN / 4) + (g << 3);
+                    const int xo1 = (b + 1) * (N_IN / 4) + (g << 3);
+                    const int4 xa0 = *reinterpret_cast<const int4*>(&xi[xo0]);
+                    const int4 xb0 = *reinterpret_cast<const int4*>(&xi[xo0 + 4]);
+                    const int4 xa1 = *reinterpret_cast<const int4*>(&xi[xo1]);
+                    const int4 xb1 = *reinterpret_cast<const int4*>(&xi[xo1 + 4]);
+                    int P0 = 0, P1 = 0;
+                    P0 = DP4A(m0, xa0.x, P0); P1 = DP4A(m0, xa1.x, P1);
+                    P0 = DP4A(m1, xa0.y, P0); P1 = DP4A(m1, xa1.y, P1);
+                    P0 = DP4A(m2, xa0.z, P0); P1 = DP4A(m2, xa1.z, P1);
+                    P0 = DP4A(m3, xa0.w, P0); P1 = DP4A(m3, xa1.w, P1);
+                    P0 = DP4A(n0, xb0.x, P0); P1 = DP4A(n0, xb1.x, P1);
+                    P0 = DP4A(n1, xb0.y, P0); P1 = DP4A(n1, xb1.y, P1);
+                    P0 = DP4A(n2, xb0.z, P0); P1 = DP4A(n2, xb1.z, P1);
+                    P0 = DP4A(n3, xb0.w, P0); P1 = DP4A(n3, xb1.w, P1);
+                    const int bg0 = b * kNB + g, bg1 = (b + 1) * kNB + g;
+                    acc[b]     = fmaf(sg, fmaf(xdd[bg0], (float) P0, xs[bg0]), acc[b]);
+                    acc[b + 1] = fmaf(sg, fmaf(xdd[bg1], (float) P1, xs[bg1]), acc[b + 1]);
+                } else if (b < B) {
+                    const int xo0 = b * (N_IN / 4) + (g << 3);
+                    const int4 xa0 = *reinterpret_cast<const int4*>(&xi[xo0]);
+                    const int4 xb0 = *reinterpret_cast<const int4*>(&xi[xo0 + 4]);
+                    int P0 = 0;
+                    P0 = DP4A(m0, xa0.x, P0); P0 = DP4A(m1, xa0.y, P0);
+                    P0 = DP4A(m2, xa0.z, P0); P0 = DP4A(m3, xa0.w, P0);
+                    P0 = DP4A(n0, xb0.x, P0); P0 = DP4A(n1, xb0.y, P0);
+                    P0 = DP4A(n2, xb0.z, P0); P0 = DP4A(n3, xb0.w, P0);
+                    const int bg0 = b * kNB + g;
+                    acc[b] = fmaf(sg, fmaf(xdd[bg0], (float) P0, xs[bg0]), acc[b]);
+                }
             }
         }
+        w_cur = w_nxt;
+        s_cur = s_nxt;
     }
 
     __syncthreads();
-    float* red = reinterpret_cast<float*>(sm_raw);  // [B][4][32], reuses xi storage
+    float* red = reinterpret_cast<float*>(sm_raw);  // [B][8][32], reuses xi storage
 #pragma unroll
     for (int b = 0; b < B_MAX; ++b) {
         if (b >= B) break;
-        red[(b << 7) + (warp << 5) + lane] = acc[b];
+        red[(b << 8) + (warp << 5) + lane] = acc[b];
     }
     __syncthreads();
 
     const int row = tile * 32 + lane;
-    for (int b = warp; b < B; b += 4) {
-        const float* rb = red + (b << 7);
-        float v = (row < n_rows) ? (rb[lane] + rb[32 + lane] + rb[64 + lane] + rb[96 + lane]) : __int_as_float(0xff800000);
-        float2* dst = cand + ((size_t) b * (size_t) n_tiles + (size_t) tile) * px::kPer;
+    if (warp < B) {
+        const float* rb = red + (warp << 8);
+        float v = (row < n_rows)
+            ? (((rb[lane] + rb[32 + lane]) + (rb[64 + lane] + rb[96 + lane])) +
+               ((rb[128 + lane] + rb[160 + lane]) + (rb[192 + lane] + rb[224 + lane])))
+            : __int_as_float(0xff800000);
+        float2* dst = cand + ((size_t) warp * (size_t) n_tiles + (size_t) tile) * px::kPer;
 #pragma unroll
         for (int k = 0; k < px::kPer; ++k) {
             float bv = v;
@@ -182,14 +210,234 @@ __device__ __forceinline__ void q80_screen_score_batch_stage(int tile, const uin
 }
 
 template <int N_IN, int B_MAX, bool CACHE_L2>
-__global__ void __launch_bounds__(128) q80_screen_score_batch_kernel(const uint4* __restrict__ wq,
+__global__ void __launch_bounds__(256) q80_screen_score_batch_kernel(const uint4* __restrict__ wq,
                                                                      const uint32_t* __restrict__ sc,
                                                                      const px::X81* __restrict__ x, int B, int n_rows,
                                                                      int n_tiles, float2* __restrict__ cand) {
     q80_screen_score_batch_stage<N_IN, B_MAX, CACHE_L2>((int) blockIdx.x, wq, sc, x, B, n_rows, n_tiles, cand);
 }
 
-// Batched 2-bit screen scoring for larger batches (B > 8): stages one 32-row weight tile once into SMEM before
+// Batched 2-bit screen scoring using INT8 Tensor Core mma.m16n8k32 (one warp = one 32-row tile, chunked K in SMEM).
+// Zero inter-warp reduction, 4x fewer activation loads across 4 tiles/CTA, bit-identical integer dot products to DP4A.
+__device__ __forceinline__ void q80_screen_mma_s8_m16n8k32(int d[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                           uint32_t b0, uint32_t b1) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+        : "=r"(d[0]), "=r"(d[1]), "=r"(d[2]), "=r"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+          "r"(0), "r"(0), "r"(0), "r"(0));
+#else
+    (void) a0; (void) a1; (void) a2; (void) a3; (void) b0; (void) b1;
+    d[0] = d[1] = d[2] = d[3] = 0;
+#endif
+}
+
+template <int N_IN, int NT, int NW_CTA, int K_CHUNK, bool CACHE_L2>
+__device__ __forceinline__ void q80_screen_score_batch_mma_stage(int cta_idx, const uint4* __restrict__ wq,
+                                                                 const uint32_t* __restrict__ sc,
+                                                                 const px::X81* __restrict__ x, int B, int n_rows,
+                                                                 int n_tiles, float2* __restrict__ cand) {
+    constexpr int kNw4 = px::nw4(N_IN), kNB = N_IN / 32;
+    constexpr int B_PAD = NT * 8;
+    constexpr int kChunks = kNB / K_CHUNK;
+    constexpr int kW4PerChunk = K_CHUNK / 2;
+    constexpr int kThreads = NW_CTA * 32;
+
+    union Smem {
+        struct {
+            uint2 xq[K_CHUNK][NT][32];
+            float xdd[K_CHUNK][B_PAD];
+            float xs[K_CHUNK][B_PAD];
+        } comp;
+        float out[NW_CTA][32];
+    };
+    __shared__ Smem sm;
+
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int g_m = lane >> 2, t_m = lane & 3;
+    const int tile = cta_idx * NW_CTA + warp;
+    const bool valid_tile = (tile < n_tiles);
+
+    float acc0[NT][4], acc1[NT][4];
+#pragma unroll
+    for (int ct = 0; ct < NT; ++ct) {
+        acc0[ct][0] = acc0[ct][1] = acc0[ct][2] = acc0[ct][3] = 0.0f;
+        acc1[ct][0] = acc1[ct][1] = acc1[ct][2] = acc1[ct][3] = 0.0f;
+    }
+
+    const int sh = 2 * t_m;
+    const size_t tile_base = (size_t) (valid_tile ? tile : 0) * kNw4 * 32 + lane;
+
+    for (int ch = 0; ch < kChunks; ++ch) {
+        const int g0 = ch * K_CHUNK;
+        const int w4_0 = ch * kW4PerChunk;
+        uint4 w_cur = CACHE_L2 ? __ldg(wq + tile_base + (size_t) w4_0 * 32) : __ldcs(wq + tile_base + (size_t) w4_0 * 32);
+        uint32_t s_cur = CACHE_L2 ? __ldg(sc + tile_base + (size_t) w4_0 * 32) : __ldcs(sc + tile_base + (size_t) w4_0 * 32);
+
+        if (ch == 0) pdl_wait();
+        else __syncthreads();
+
+        constexpr int kXTotal = K_CHUNK * NT * 32;
+        for (int idx = tid; idx < kXTotal; idx += kThreads) {
+            const int ilane = idx & 31, grp_ct = idx >> 5, ct = grp_ct % NT, lgrp = grp_ct / NT;
+            const int ig = ilane >> 2, it = ilane & 3, col = ct * 8 + ig;
+            if (col < B) {
+                const uint32_t* q = reinterpret_cast<const uint32_t*>(x[(size_t) col * kNB + (g0 + lgrp)].qs);
+                sm.comp.xq[lgrp][ct][ilane] = make_uint2(q[it], q[4 + it]);
+            } else {
+                sm.comp.xq[lgrp][ct][ilane] = make_uint2(0u, 0u);
+            }
+        }
+        constexpr int kSTotal = K_CHUNK * B_PAD;
+        for (int idx = tid; idx < kSTotal; idx += kThreads) {
+            const int col = idx & (B_PAD - 1), lgrp = idx / B_PAD;
+            if (col < B) {
+                const px::X81& xb = x[(size_t) col * kNB + (g0 + lgrp)];
+                const int* q = reinterpret_cast<const int*>(xb.qs);
+                int sum = 0;
+#pragma unroll
+                for (int k = 0; k < 8; ++k) sum = DP4A(0x01010101, q[k], sum);
+                const float d8 = __low2float(xb.ds);
+                sm.comp.xdd[lgrp][col] = d8;
+                sm.comp.xs[lgrp][col] = -1.5f * d8 * (float) sum;
+            } else {
+                sm.comp.xdd[lgrp][col] = 0.0f;
+                sm.comp.xs[lgrp][col] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        if (valid_tile) {
+#pragma unroll 1
+            for (int j = 0; j < kW4PerChunk; ++j) {
+                uint4 w_nxt;
+                uint32_t s_nxt;
+                if (j + 1 < kW4PerChunk) {
+                    const size_t off = tile_base + (size_t) (w4_0 + j + 1) * 32;
+                    w_nxt = CACHE_L2 ? __ldg(wq + off) : __ldcs(wq + off);
+                    s_nxt = CACHE_L2 ? __ldg(sc + off) : __ldcs(sc + off);
+                }
+                const uint32_t ww[4] = {w_cur.x, w_cur.y, w_cur.z, w_cur.w};
+                const float2 sg2 = __half22float2(*reinterpret_cast<const __half2*>(&s_cur));
+                const float sg_arr[2] = {sg2.x, sg2.y};
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int lgrp = 2 * j + h;
+                    const uint32_t va = ww[2 * h], vb = ww[2 * h + 1];
+                    const float sg = sg_arr[h];
+                    const uint32_t a0_lo = (__shfl_sync(0xffffffffu, va, g_m)      >> sh) & 0x03030303u;
+                    const uint32_t a1_lo = (__shfl_sync(0xffffffffu, va, g_m + 8)  >> sh) & 0x03030303u;
+                    const uint32_t a2_lo = (__shfl_sync(0xffffffffu, vb, g_m)      >> sh) & 0x03030303u;
+                    const uint32_t a3_lo = (__shfl_sync(0xffffffffu, vb, g_m + 8)  >> sh) & 0x03030303u;
+                    const float sg_0 = __shfl_sync(0xffffffffu, sg, g_m);
+                    const float sg_8 = __shfl_sync(0xffffffffu, sg, g_m + 8);
+                    const uint32_t a0_hi = (__shfl_sync(0xffffffffu, va, g_m + 16) >> sh) & 0x03030303u;
+                    const uint32_t a1_hi = (__shfl_sync(0xffffffffu, va, g_m + 24) >> sh) & 0x03030303u;
+                    const uint32_t a2_hi = (__shfl_sync(0xffffffffu, vb, g_m + 16) >> sh) & 0x03030303u;
+                    const uint32_t a3_hi = (__shfl_sync(0xffffffffu, vb, g_m + 24) >> sh) & 0x03030303u;
+                    const float sg_16 = __shfl_sync(0xffffffffu, sg, g_m + 16);
+                    const float sg_24 = __shfl_sync(0xffffffffu, sg, g_m + 24);
+#pragma unroll
+                    for (int ct = 0; ct < NT; ++ct) {
+                        const uint2 bq = sm.comp.xq[lgrp][ct][lane];
+                        int d0[4], d1[4];
+                        q80_screen_mma_s8_m16n8k32(d0, a0_lo, a1_lo, a2_lo, a3_lo, bq.x, bq.y);
+                        q80_screen_mma_s8_m16n8k32(d1, a0_hi, a1_hi, a2_hi, a3_hi, bq.x, bq.y);
+                        const int c0 = ct * 8 + 2 * t_m;
+                        const float xd0 = sm.comp.xdd[lgrp][c0], xd1 = sm.comp.xdd[lgrp][c0 + 1];
+                        const float xs0 = sm.comp.xs[lgrp][c0],  xs1 = sm.comp.xs[lgrp][c0 + 1];
+                        acc0[ct][0] = fmaf(sg_0,  fmaf(xd0, (float) d0[0], xs0), acc0[ct][0]);
+                        acc0[ct][1] = fmaf(sg_0,  fmaf(xd1, (float) d0[1], xs1), acc0[ct][1]);
+                        acc0[ct][2] = fmaf(sg_8,  fmaf(xd0, (float) d0[2], xs0), acc0[ct][2]);
+                        acc0[ct][3] = fmaf(sg_8,  fmaf(xd1, (float) d0[3], xs1), acc0[ct][3]);
+                        acc1[ct][0] = fmaf(sg_16, fmaf(xd0, (float) d1[0], xs0), acc1[ct][0]);
+                        acc1[ct][1] = fmaf(sg_16, fmaf(xd1, (float) d1[1], xs1), acc1[ct][1]);
+                        acc1[ct][2] = fmaf(sg_24, fmaf(xd0, (float) d1[2], xs0), acc1[ct][2]);
+                        acc1[ct][3] = fmaf(sg_24, fmaf(xd1, (float) d1[3], xs1), acc1[ct][3]);
+                    }
+                }
+                w_cur = w_nxt;
+                s_cur = s_nxt;
+            }
+        }
+    }
+
+    __syncthreads();
+    if (!valid_tile) return;
+
+    const int row = tile * 32 + lane;
+#pragma unroll
+    for (int ct = 0; ct < NT; ++ct) {
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const int col_a = ct * 8 + 2 * p;
+            if (col_a < B) {
+                if (t_m == p) {
+                    sm.out[warp][g_m]      = acc0[ct][0];
+                    sm.out[warp][g_m + 8]  = acc0[ct][2];
+                    sm.out[warp][g_m + 16] = acc1[ct][0];
+                    sm.out[warp][g_m + 24] = acc1[ct][2];
+                }
+                __syncwarp();
+                float v = (row < n_rows) ? sm.out[warp][lane] : __int_as_float(0xff800000);
+                float2* dst = cand + ((size_t) col_a * (size_t) n_tiles + (size_t) tile) * px::kPer;
+#pragma unroll
+                for (int k = 0; k < px::kPer; ++k) {
+                    float bv = v;
+                    int bi = lane;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                    }
+                    if (lane == 0) dst[k] = make_float2(bv, __int_as_float(tile * 32 + bi));
+                    if (lane == bi) v = __int_as_float(0xff800000);
+                }
+                __syncwarp();
+            }
+            const int col_b = col_a + 1;
+            if (col_b < B) {
+                if (t_m == p) {
+                    sm.out[warp][g_m]      = acc0[ct][1];
+                    sm.out[warp][g_m + 8]  = acc0[ct][3];
+                    sm.out[warp][g_m + 16] = acc1[ct][1];
+                    sm.out[warp][g_m + 24] = acc1[ct][3];
+                }
+                __syncwarp();
+                float v = (row < n_rows) ? sm.out[warp][lane] : __int_as_float(0xff800000);
+                float2* dst = cand + ((size_t) col_b * (size_t) n_tiles + (size_t) tile) * px::kPer;
+#pragma unroll
+                for (int k = 0; k < px::kPer; ++k) {
+                    float bv = v;
+                    int bi = lane;
+#pragma unroll
+                    for (int o = 16; o > 0; o >>= 1) {
+                        const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                        const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                    }
+                    if (lane == 0) dst[k] = make_float2(bv, __int_as_float(tile * 32 + bi));
+                    if (lane == bi) v = __int_as_float(0xff800000);
+                }
+                __syncwarp();
+            }
+        }
+    }
+}
+
+template <int N_IN, int NT, int NW_CTA, int K_CHUNK, bool CACHE_L2>
+__global__ void __launch_bounds__(NW_CTA * 32, 2)
+q80_screen_score_batch_mma_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
+                                  const px::X81* __restrict__ x, int B, int n_rows, int n_tiles,
+                                  float2* __restrict__ cand) {
+    q80_screen_score_batch_mma_stage<N_IN, NT, NW_CTA, K_CHUNK, CACHE_L2>(
+        (int) blockIdx.x, wq, sc, x, B, n_rows, n_tiles, cand);
+}
+
+// Batched 2-bit screen scoring for larger batches (B > 16): stages one 32-row weight tile once into SMEM before
 // pdl_wait and scores pairs of activation rows so the 2-bit weights are read from global memory only once for all B.
 template <int N_IN, bool CACHE_L2>
 __device__ void q80_screen_score_batch_smem_stage(int tile, const uint4* __restrict__ wq,
@@ -573,11 +821,21 @@ static void launch_score_batch_impl(const uint4* wq, const uint32_t* sc, const p
     constexpr int kNB = N_IN / 32;
     if (batch <= 4) {
         const size_t smem = (size_t) batch * ((size_t) (N_IN / 4) * sizeof(int) + 2 * (size_t) kNB * sizeof(float));
-        launch_pdl(q80_screen_score_batch_kernel<N_IN, 4, CACHE_L2>, dim3((unsigned) tiles), dim3(128), smem, s,
+        launch_pdl(q80_screen_score_batch_kernel<N_IN, 4, CACHE_L2>, dim3((unsigned) tiles), dim3(256), smem, s,
                    wq, sc, x, batch, n_rows, tiles, cand);
     } else if (batch <= 8) {
-        const size_t smem = (size_t) batch * ((size_t) (N_IN / 4) * sizeof(int) + 2 * (size_t) kNB * sizeof(float));
-        launch_pdl(q80_screen_score_batch_kernel<N_IN, 8, CACHE_L2>, dim3((unsigned) tiles), dim3(128), smem, s,
+        if constexpr (CACHE_L2 && (kNB % 16 == 0)) {
+            launch_pdl(q80_screen_score_batch_mma_kernel<N_IN, 1, 4, 16, true>,
+                       dim3((unsigned) ((tiles + 3) / 4)), dim3(128), 0, s,
+                       wq, sc, x, batch, n_rows, tiles, cand);
+        } else {
+            const size_t smem = (size_t) batch * ((size_t) (N_IN / 4) * sizeof(int) + 2 * (size_t) kNB * sizeof(float));
+            launch_pdl(q80_screen_score_batch_kernel<N_IN, 8, CACHE_L2>, dim3((unsigned) tiles), dim3(256), smem, s,
+                       wq, sc, x, batch, n_rows, tiles, cand);
+        }
+    } else if (batch <= 16 && (kNB % 32 == 0)) {
+        launch_pdl(q80_screen_score_batch_mma_kernel<N_IN, 2, 4, 32, CACHE_L2>,
+                   dim3((unsigned) ((tiles + 3) / 4)), dim3(128), 0, s,
                    wq, sc, x, batch, n_rows, tiles, cand);
     } else {
         launch_pdl(q80_screen_score_batch_smem_kernel<N_IN, CACHE_L2>, dim3((unsigned) tiles), dim3(128), 0, s,

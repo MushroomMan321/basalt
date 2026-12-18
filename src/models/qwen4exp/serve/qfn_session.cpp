@@ -143,11 +143,17 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
     if (rt.dfly_qsa_on) {
         const int64_t t_tap0 = dtiming ? rt.dfly_timing_.now_ns() : 0;
         if (dtiming) rt.dfly_timing_.record_event(DflyEventSlot::kTapCopyStart, rt.ver.stream());
+        int cap_bs[basalt::kernels::kVerifyMaxT];
+        int cap_vr[basalt::kernels::kVerifyMaxT];
+        int64_t cap_pos[basalt::kernels::kVerifyMaxT];
         for (int i = 0; i < n; ++i) {
             const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
-            if (!rt.dfly_capture_row(s.b_, s.r0_ + kept[i] - 1, s.pos0_ + kept[i] - 1, err))
-                return {Status::Error, err};
+            cap_bs[i] = s.b_;
+            cap_vr[i] = s.r0_ + kept[i] - 1;
+            cap_pos[i] = s.pos0_ + kept[i] - 1;
         }
+        if (!rt.dfly_capture_rows_batch(cap_bs, cap_vr, cap_pos, n, err))
+            return {Status::Error, err};
         if (dtiming) {
             rt.dfly_timing_.record_event(DflyEventSlot::kTapCopyEnd, rt.ver.stream());
             if (auto* w = rt.dfly_timing_.current())

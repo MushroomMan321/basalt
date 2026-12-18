@@ -395,10 +395,13 @@ int dfly2_qsa_default_lm_rows(int vocab) {
     return vocab >= kDefaultShortlist ? kDefaultShortlist : vocab;
 }
 
-DflyQsaRegimeDecision dfly2_qsa_regime_policy(int active_slots, int64_t pos, float tau_ema, int obs_windows) {
+DflyQsaRegimeDecision dfly2_qsa_regime_policy(int active_slots, int64_t pos, float tau_ema, int obs_windows,
+                                              int sm_count) {
     DflyQsaRegimeDecision out{};
     const float tau = obs_windows > 0 ? std::clamp(tau_ema, 1.0f, (float) kDflyQsaBlock) : DflyQsaSlotTap::kInitTauEma;
     const float t = std::clamp((tau - 2.2f) / (4.4f - 2.2f), 0.0f, 1.0f);
+    const bool narrow_sm = (sm_count > 0 && sm_count <= 96);
+    const bool wide_sm = (sm_count > 96);
 
     if (active_slots <= 1) {
         out.max_drafts = kDflyQsaDrafts;
@@ -415,7 +418,24 @@ DflyQsaRegimeDecision dfly2_qsa_regime_policy(int active_slots, int64_t pos, flo
         out.cum_clip = -rc;
         return out;
     }
-    out.max_drafts = 3;
+    if (wide_sm && active_slots <= 10) {
+        if (obs_windows >= 10 && tau < 1.66f) {
+            out.max_drafts = ((pos & 31) == 0) ? 2 : 0;
+            out.cum_clip = -0.14f;
+            return out;
+        }
+        if (obs_windows >= 6 && tau >= 2.02f) {
+            out.max_drafts = 4;
+            const float rc = 0.14f * (1.0f - t) + 0.08f * t;
+            out.cum_clip = -rc;
+            return out;
+        }
+        out.max_drafts = 3;
+        const float rc = 0.14f * (1.0f - t) + 0.08f * t;
+        out.cum_clip = -rc;
+        return out;
+    }
+    out.max_drafts = narrow_sm ? 2 : 3;
     const float rc = 0.14f * (1.0f - t) + 0.08f * t;
     out.cum_clip = -rc;
     return out;

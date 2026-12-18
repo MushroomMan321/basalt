@@ -2825,15 +2825,15 @@ void HC_FUSED_READ(const HcFusedArgs& a, void* stream) {
     }
 #ifdef HC_FUSED_VARIANT
     if (g_dbg == nullptr) {
-#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121
         constexpr double kDefaultHcBatched = 1.0;
-#else
-        constexpr double kDefaultHcBatched = 0.0;
-#endif
         const int batched_mode = (int) basalt::core::exp_flag("hc_fused_batched", kDefaultHcBatched);
         if (batched_mode > 0) {
             const DevInfo& d = dev_info();
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121
             const bool use_batched = (batched_mode >= 2) || (a.T > MAXT) || (d.sms <= 96 && d.batched_occ >= 2);
+#else
+            const bool use_batched = (batched_mode >= 2) || (a.T > MAXT);
+#endif
             if (use_batched && hc_fused_read_batched(a, stream, batched_mode)) return;
         }
     }

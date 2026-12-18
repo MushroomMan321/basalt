@@ -155,8 +155,9 @@ bool dfly2_qsa_default_q80_screen();
 int dfly2_qsa_default_lm_rows(int vocab);
 
 /// Selects per-slot draft depth and expected-rate clipping threshold by active concurrency bucket,
-/// sequence position, and online accepted-tokens EMA (zero host sync, zero graph recapture).
-DflyQsaRegimeDecision dfly2_qsa_regime_policy(int active_slots, int64_t pos, float tau_ema, int obs_windows);
+/// sequence position, online accepted-tokens EMA, and GPU SM count (zero host sync, zero graph recapture).
+DflyQsaRegimeDecision dfly2_qsa_regime_policy(int active_slots, int64_t pos, float tau_ema, int obs_windows,
+                                              int sm_count = 0);
 
 /// Logical tensor group used to route separate trunk vs draft-head NVFP4 opt-ins.
 enum class DflyQsaTensorGroup : uint8_t {
@@ -426,6 +427,21 @@ public:
     bool capture_verify_row(const float* head_mixed_row, const int32_t* const* sel_rows,
                             int64_t committed_pos, void* stream, std::string& err);
 
+    /// Prepares metadata and returns device destination buffers for batched 5-layer capture.
+    bool prepare_batch_capture(int64_t committed_pos, float*& dst_hidden, int32_t*& dst_sel, int& width) {
+        if (!hidden_ || !sel_ || committed_pos < 0 || layers_ != kDflyQsaLayers) {
+            invalidate();
+            return false;
+        }
+        width = (int) std::min<int64_t>(committed_pos + 1, cap_);
+        sel_mask_ = (1u << layers_) - 1u;
+        for (int i = 0; i < layers_; ++i) sel_n_[(size_t) i] = width;
+        valid_pos_ = committed_pos;
+        dst_hidden = hidden_;
+        dst_sel = sel_;
+        return true;
+    }
+
     /// Captures one upper-5 QSA layer's selected indices for the last prompt token during prefill.
     bool capture_prefill_sel(int slot_idx, const int32_t* sel_row, int64_t committed_pos,
                              void* stream, std::string& err);
@@ -445,19 +461,24 @@ public:
 
     /// Online per-slot acceptance tracker (tokens kept per verified draft window), reset on invalidate().
     static constexpr float kInitTauEma = 3.2f;
+    static constexpr float kInitRawTauEma = 2.0f;
     void observe_kept(int kept, int offered) {
         if (offered <= 0 || kept < 1) return;
-        float k = (float) std::clamp(kept, 1, kDflyQsaBlock);
+        const float raw_k = (float) std::clamp(kept, 1, kDflyQsaBlock);
+        float k = raw_k;
         // When every proposed draft is accepted under a clipped budget, nudge upward so a
         // recovering high-tau span escapes tight clipping immediately (no feedback starvation).
         if (kept >= offered + 1 && offered < kDflyQsaDrafts) {
             k = std::min<float>((float) kDflyQsaBlock, k + 1.0f);
         }
         const float alpha = obs_windows_ < 4 ? 0.30f : 0.25f;
+        const float raw_alpha = obs_windows_ < 4 ? 0.25f : 0.15f;
         tau_ema_ = (1.0f - alpha) * tau_ema_ + alpha * k;
+        raw_tau_ema_ = (1.0f - raw_alpha) * raw_tau_ema_ + raw_alpha * raw_k;
         ++obs_windows_;
     }
     float tau_ema() const { return tau_ema_; }
+    float raw_tau_ema() const { return raw_tau_ema_; }
     int obs_windows() const { return obs_windows_; }
 
 private:
@@ -470,6 +491,7 @@ private:
     unsigned sel_mask_ = 0;
     std::array<int, kDflyQsaLayers> sel_n_{};
     float tau_ema_ = kInitTauEma;
+    float raw_tau_ema_ = kInitRawTauEma;
     int obs_windows_ = 0;
 };
 

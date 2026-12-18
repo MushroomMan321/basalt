@@ -38,15 +38,23 @@ __device__ __forceinline__ void mma_s8_k16(int (&d)[4], uint32_t a0, uint32_t a1
 // run the same frame with their own block products (mx_tile_mma) and the same tree; an entry's arithmetic never depends on
 // the entries beside it.
 constexpr int kNvSubRows = 16;
+template<int TY, int K, bool GU, int CT>
+constexpr int kNvSubRowsOf = (TY == 40 && !GU && K == 512 && CT == 1) ? 32 : kNvSubRows;
+template<int TY, int K, bool GU, int CT>
+constexpr bool kNvDbuf = (TY == 40 && CT == 1 && (K == 512 || K == 2048));
+template<int TY, int K, bool GU, int CT>
+constexpr bool kNvPrefetch = !kNvDbuf<TY, K, GU, CT>;
 // bytes of a weight row of K NVFP4 values (blocks of 64 values in 36 bytes); a tile's bytes; tiles in flight; a warp's k16
 // steps (k = wp + 8 j; MXFP8 rows are K / 128 blocks of 132 bytes, a warp's steps its 32-value blocks u = wp + 8 j)
 template<int TY, int K> constexpr int kNvRowBytes = TY == 40 ? K / 64 * 36 : K / 128 * 132;
-template<int TY, int K> constexpr int kNvTileBytes = kNvSubRows * kNvRowBytes<TY, K>;
+template<int TY, int K, bool GU = true, int CT = 1>
+constexpr int kNvTileBytes = kNvSubRowsOf<TY, K, GU, CT> * kNvRowBytes<TY, K>;
 template<bool GU> constexpr int kNvStages = GU ? 2 : 3;
 template<int K> constexpr int kNvSteps = K / 128;
 template<int K> constexpr int kMxSteps = (K / 32 + 7) / 8;
 template<int TY, int K, bool GU, int CT>
-constexpr size_t kNvSmemBytes = (size_t) kNvStages<GU> * kNvTileBytes<TY, K> + (size_t) 8 * CT * kNvSubRows * 9 * 4;
+constexpr size_t kNvSmemBytes = (size_t) kNvStages<GU> * kNvTileBytes<TY, K, GU, CT> +
+                                (size_t) (kNvDbuf<TY, K, GU, CT> ? 2 : 1) * 8 * CT * kNvSubRowsOf<TY, K, GU, CT> * 9 * 4;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 __device__ __forceinline__ unsigned gu_su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
@@ -282,14 +290,17 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
                                                    float* __restrict__ out0,
                                                    float* __restrict__ out1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    constexpr int RB = kNvRowBytes<TY, K>, TB = kNvTileBytes<TY, K>, NS = kNvStages<GU>;
-    if constexpr (!DEP) pdl_launch_dependents();
+    constexpr int SUBR = kNvSubRowsOf<TY, K, GU, CT>;
+    constexpr bool DBUF = kNvDbuf<TY, K, GU, CT>;
+    constexpr bool PREF = kNvPrefetch<TY, K, GU, CT>;
+    constexpr int RB = kNvRowBytes<TY, K>, TB = kNvTileBytes<TY, K, GU, CT>, NS = kNvStages<GU>;
     constexpr int C = 8 * CT;
+    constexpr int kPartElems = 8 * CT * SUBR * 9;
     __shared__ int s_pre[kNvMaxGroups + 1];   // the work items before each group: nx a chunk of C entries
     __shared__ int s_wsum[8];
     __shared__ __align__(8) unsigned long long bar[NS];
     const int ng = *n_groups;
-    const int nx = (GU ? 2 * (int) L.n_ff : (int) L.n_embd) / kNvSubRows;
+    const int nx = (GU ? 2 * (int) L.n_ff : (int) L.n_embd) / SUBR;
     const int wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     {   // the exclusive prefix of the groups' items, chunked at 256 threads per pass
         if (tid == 0) s_pre[0] = 0;
@@ -315,13 +326,13 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
     const int total = s_pre[ng];
     const int per = (total + blocks - 1) / blocks;
     const int i0 = block * per, i1 = min(total, i0 + per);
-    float* s_part = reinterpret_cast<float*>(smem + NS * TB);
+    float* s_part_base = reinterpret_cast<float*>(smem + NS * TB);
     // item i: its group (searched on from `gi`), the chunk's first entry and the tile's first row
     const auto locate = [&](int i, int& gi, int& e, int& row0) {
         while (i >= s_pre[gi + 1]) ++gi;
         const int u = i - s_pre[gi], c = u / nx;
         e = grp_start[gi] + c * C;
-        row0 = (u - c * nx) * kNvSubRows;
+        row0 = (u - c * nx) * SUBR;
     };
     const auto src = [&](int gi, int row0) {
         const uint8_t* blob = (const uint8_t*) grp_ptr[gi];
@@ -333,14 +344,16 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
         }
     };
     int ahead_g = 0;   // the search position of the items requested ahead
-    const auto request = [&](int i, int slot) {   // thread 0: item i's tile into `slot`, the one after it into L2
+    const auto request = [&](int i, int slot) {   // thread 0: item i's tile into `slot`, optionally prefetch next into L2
         int e_a, r_a;
         locate(i, ahead_g, e_a, r_a);
         tile_load(smem + slot * TB, &bar[slot], src(ahead_g, r_a), (unsigned) TB);
-        if (i + 1 < i1) {
-            int gj = ahead_g;
-            locate(i + 1, gj, e_a, r_a);
-            tile_prefetch(src(gj, r_a), (unsigned) TB);
+        if constexpr (PREF) {
+            if (i + 1 < i1) {
+                int gj = ahead_g;
+                locate(i + 1, gj, e_a, r_a);
+                tile_prefetch(src(gj, r_a), (unsigned) TB);
+            }
         }
     };
     if (tid == 0 && i0 < i1) {
@@ -350,9 +363,11 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
     }
     if constexpr (DEP) {
         pdl_wait();
-        pdl_launch_dependents();
     }
-    if (i0 >= i1) return;
+    if (i0 >= i1) {
+        pdl_launch_dependents();
+        return;
+    }
     __syncthreads();   // the barriers' init seen
     constexpr bool kInt8 = TY == 40 && (GU || K == 512);   // NVFP4 gate/up and kA3b down: v1's exact sub-block dots
     std::conditional_t<kInt8, NvCols<K, CT>, MxCols<K, CT>> x;
@@ -371,36 +386,41 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
             held_e = e;
         }
         uint8_t* tile = smem + (k % NS) * TB;
-        const uint8_t* wra = tile + (size_t) g * RB;
-        const uint8_t* wrb = wra + 8 * RB;
+        float* s_part = DBUF ? (s_part_base + (k & 1) * kPartElems) : s_part_base;
         gu_mb_wait(&bar[k % NS], (unsigned) (k / NS) & 1u);
-        float acc[CT][4][4] = {};
-        if constexpr (kInt8) {
-            if (CT == 1 || ne <= 8) nv_tile_mma<K, 1, CT>(wra, wrb, x, wp, t, acc);
-            else nv_tile_mma<K, CT, CT>(wra, wrb, x, wp, t, acc);
-        } else {
-            if (CT == 1 || ne <= 8) mx_tile_mma<TY, K, 1, CT>(wra, wrb, x, wp, t, acc);
-            else mx_tile_mma<TY, K, CT, CT>(wra, wrb, x, wp, t, acc);
-        }
 #pragma unroll
-        for (int ct = 0; ct < CT; ++ct) {
-            if (8 * ct >= ne) break;
+        for (int rh = 0; rh < SUBR / kNvSubRows; ++rh) {
+            const uint8_t* wra = tile + (size_t) (rh * kNvSubRows + g) * RB;
+            const uint8_t* wrb = wra + 8 * RB;
+            float acc[CT][4][4] = {};
+            if constexpr (kInt8) {
+                if (CT == 1 || ne <= 8) nv_tile_mma<K, 1, CT>(wra, wrb, x, wp, t, acc);
+                else nv_tile_mma<K, CT, CT>(wra, wrb, x, wp, t, acc);
+            } else {
+                if (CT == 1 || ne <= 8) mx_tile_mma<TY, K, 1, CT>(wra, wrb, x, wp, t, acc);
+                else mx_tile_mma<TY, K, CT, CT>(wra, wrb, x, wp, t, acc);
+            }
 #pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                const int col = 8 * ct + 2 * t + (q & 1);
-                if (col < ne) {
-                    const int row = 8 * (q >> 1) + g;
-                    const float u0 = __fadd_rn(acc[ct][0][q], acc[ct][2][q]);
-                    const float u1 = __fadd_rn(acc[ct][1][q], acc[ct][3][q]);
-                    s_part[(col * kNvSubRows + row) * 9 + wp] = __fadd_rn(u0, u1);
+            for (int ct = 0; ct < CT; ++ct) {
+                if (8 * ct >= ne) break;
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const int col = 8 * ct + 2 * t + (q & 1);
+                    if (col < ne) {
+                        const int row = rh * kNvSubRows + 8 * (q >> 1) + g;
+                        const float u0 = __fadd_rn(acc[ct][0][q], acc[ct][2][q]);
+                        const float u1 = __fadd_rn(acc[ct][1][q], acc[ct][3][q]);
+                        s_part[(col * SUBR + row) * 9 + wp] = __fadd_rn(u0, u1);
+                    }
                 }
             }
         }
         __syncthreads();   // the sums are in, and every warp is done with the tile
         if (tid == 0 && i + NS < i1) request(i + NS, k % NS);   // the tile's slot takes the item NS on
-        for (int idx = tid; idx < ne * kNvSubRows; idx += 256) {
-            const int row = idx & (kNvSubRows - 1), col = idx / kNvSubRows;
-            const float* p = s_part + (col * kNvSubRows + row) * 9;
+        if (i + 1 == i1) pdl_launch_dependents();   // launch dependents on the final tile to avoid spinning early on SMs
+        for (int idx = tid; idx < ne * SUBR; idx += 256) {
+            const int row = idx & (SUBR - 1), col = idx / SUBR;
+            const float* p = s_part + (col * SUBR + row) * 9;
             const float r4_0 = __fadd_rn(p[0], p[4]), r4_1 = __fadd_rn(p[1], p[5]);
             const float r4_2 = __fadd_rn(p[2], p[6]), r4_3 = __fadd_rn(p[3], p[7]);
             const float r2_0 = __fadd_rn(r4_0, r4_2), r2_1 = __fadd_rn(r4_1, r4_3);
@@ -408,7 +428,7 @@ __device__ __forceinline__ void expert_stream_stage(int block, int blocks, int t
             if constexpr (GU) dst[(size_t) (e + col) * L.n_ff + r0 + row] = v;
             else dst[(size_t) ent[e + col] * L.n_embd + r0 + row] = v;
         }
-        __syncthreads();   // the sums are read before the next ones
+        if constexpr (!DBUF) __syncthreads();   // double-buffered s_part avoids a second barrier
     }
 #else
     (void) block; (void) blocks; (void) tid; (void) smem; (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent;

@@ -105,7 +105,12 @@ int QfnEngine::init_slots() {
     }
     if (dfly_qsa_on) {
         const basalt::core::OnDevice on0(0);
-        if (cudaStreamCreateWithFlags(&dfly_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+        int least_p = 0, greatest_p = 0;
+        const bool hi_prio = o.batch > 0 && cudaDeviceGetStreamPriorityRange(&least_p, &greatest_p) == cudaSuccess;
+        const cudaError_t se = hi_prio
+            ? cudaStreamCreateWithPriority(&dfly_stream_, cudaStreamNonBlocking, greatest_p)
+            : cudaStreamCreateWithFlags(&dfly_stream_, cudaStreamNonBlocking);
+        if (se != cudaSuccess ||
             cudaEventCreateWithFlags(&dfly_verify_ev_, cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&dfly_done_ev_, cudaEventDisableTiming) != cudaSuccess) {
             err = std::string("qwen4exp dfly2-qsa stream: ") + cudaGetErrorString(cudaGetLastError());

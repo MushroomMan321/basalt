@@ -4,6 +4,7 @@
 #include "basalt/models/qwen4exp/kernels/dfly2_qsa.hpp"
 
 #include "basalt/kernels/f16_bits.hpp"
+#include "basalt/kernels/q8_1_finite.hpp"
 #include "basalt/models/qwen4exp/kernels/mrope.hpp"
 #include "basalt/models/qwen4exp/kernels/native_rope.hpp"
 #include "basalt/models/qwen4exp/kernels/rope_scaling.hpp"
@@ -38,6 +39,18 @@ __device__ __forceinline__ uint32_t hw_u32_from_f32x2(float a, float b) {
 constexpr int kAttnThreads = 128;   // 4 warps, 2 dims/thread across head_dim = 256
 constexpr int kAttnSplits = 8;      // split-K count for single-query HC attention
 constexpr int kKvQ8Group = 64;      // matches kv_q8.hpp KV_Q8_GROUP
+
+struct DflyQ81Block {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(DflyQ81Block) == 36);
+
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int m = 16; m > 0; m >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, m));
+    return v;
+}
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -1269,7 +1282,7 @@ hc_norm_concat_pack_kernel(const float* __restrict__ h_norm_row, const float* __
 __global__ void __launch_bounds__(256)
 add3_conf_cond_pack_kernel(const float* __restrict__ z_row, const float* __restrict__ hc_down,
                            const float* __restrict__ hc_o, float* __restrict__ hc_h_out,
-                           uint16_t* __restrict__ act_bf16_out,
+                           uint16_t* __restrict__ act_bf16_out, DflyQ81Block* __restrict__ xq_q81_out,
                            const float* __restrict__ w, const float* __restrict__ b, int cols,
                            float* __restrict__ out_prob, int32_t* __restrict__ made_dev,
                            float conf_clip, float cum_clip_arg, const float* __restrict__ cum_clip_dev,
@@ -1285,6 +1298,14 @@ add3_conf_cond_pack_kernel(const float* __restrict__ z_row, const float* __restr
         const float h = z_row[i] + hc_down[i] + hc_o[i];
         hc_h_out[i] = h;
         if (act_bf16_out != nullptr) act_bf16_out[i] = __bfloat16_as_ushort(__float2bfloat16_rn(h));
+        if (xq_q81_out != nullptr) {
+            const float amax = warp_max(fabsf(h));
+            const float bsum = warp_sum(h);
+            const float d = q8_1_finite(amax / 127.0f);
+            const int blk = i >> 5;
+            xq_q81_out[blk].qs[lane] = q8_1_quant(h, d, amax);
+            if (lane == 0) xq_q81_out[blk].ds = q8_1_ds(d, bsum);
+        }
         s += h * w[i];
     }
     s = warp_sum(s);
@@ -1296,16 +1317,16 @@ add3_conf_cond_pack_kernel(const float* __restrict__ z_row, const float* __restr
         for (int i = 0; i < 8; ++i) tot += wsum[i];
         const float prob = 1.0f / (1.0f + expf(-tot));
         out_prob[0] = prob;
-        float cum = prob;
+        float cum = dfly2_qsa_corr_surv_step(1.0f, prob, 0);
         float exp_prev = 1.0f;
         if (step_idx > 0) {
             const float* probs_base = out_prob - step_idx;
-            float p_acc = 1.0f;
+            float s_acc = 1.0f;
             for (int i = 0; i < step_idx; ++i) {
-                p_acc *= probs_base[i];
-                exp_prev += p_acc;
+                s_acc = dfly2_qsa_corr_surv_step(s_acc, probs_base[i], i);
+                exp_prev += s_acc;
             }
-            cum = p_acc * prob;
+            cum = dfly2_qsa_corr_surv_step(s_acc, prob, step_idx);
         }
         bool cum_ok = true;
         if (cum_clip > 0.0f) {
@@ -1353,16 +1374,16 @@ conf_cond_kernel(const float* __restrict__ x, const float* __restrict__ w,
         for (int i = 0; i < 8; ++i) tot += wsum[i];
         const float prob = 1.0f / (1.0f + expf(-tot));
         out_prob[0] = prob;
-        float cum = prob;
+        float cum = dfly2_qsa_corr_surv_step(1.0f, prob, 0);
         float exp_prev = 1.0f;
         if (step_idx > 0) {
             const float* probs_base = out_prob - step_idx;
-            float p_acc = 1.0f;
+            float s_acc = 1.0f;
             for (int i = 0; i < step_idx; ++i) {
-                p_acc *= probs_base[i];
-                exp_prev += p_acc;
+                s_acc = dfly2_qsa_corr_surv_step(s_acc, probs_base[i], i);
+                exp_prev += s_acc;
             }
-            cum = p_acc * prob;
+            cum = dfly2_qsa_corr_surv_step(s_acc, prob, step_idx);
         }
         // Negative cum_clip encodes expected-rate marginal row cost rc = -cum_clip:
         // keep slot j iff (exp_prev + cum) / (1 + rc*(j+1)) >= exp_prev / (1 + rc*j)
@@ -1424,6 +1445,44 @@ capture_row_kernel(const float* __restrict__ src_hidden, float* __restrict__ dst
     } else {
         for (int i = tid; i < width; i += 256) dst[i] = src[i];
     }
+}
+
+__device__ __forceinline__ void capture_rows_batch_stage(const DflyQsaCaptureBatchArgs& a, int bx, int item, int tid) {
+    if (item >= a.count) return;
+    const int vr = a.ver_row[item];
+    if (bx == 0) {
+        const float* src_h = a.src_hidden_base + (size_t) vr * (size_t) a.E;
+        float* dst_h = a.dst_hidden[item];
+        if ((((reinterpret_cast<uintptr_t>(src_h) | reinterpret_cast<uintptr_t>(dst_h)) & 15u) == 0u)) {
+            const int vec = a.E >> 2;
+            const float4* s4 = reinterpret_cast<const float4*>(src_h);
+            float4* d4 = reinterpret_cast<float4*>(dst_h);
+            for (int i = tid; i < vec; i += 256) d4[i] = s4[i];
+            for (int i = (vec << 2) + tid; i < a.E; i += 256) dst_h[i] = src_h[i];
+        } else {
+            for (int i = tid; i < a.E; i += 256) dst_h[i] = src_h[i];
+        }
+        return;
+    }
+    const int width = a.width[item];
+    if (width <= 0) return;
+    const int layer = bx - 1;
+    const int32_t* src = a.sel_base[layer] + (size_t) vr * (size_t) a.cap;
+    int32_t* dst = a.dst_sel[item] + (size_t) layer * (size_t) a.cap;
+    if ((((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u)) {
+        const int vec = width >> 2;
+        const int4* s4 = reinterpret_cast<const int4*>(src);
+        int4* d4 = reinterpret_cast<int4*>(dst);
+        for (int i = tid; i < vec; i += 256) d4[i] = s4[i];
+        for (int i = (vec << 2) + tid; i < width; i += 256) dst[i] = src[i];
+    } else {
+        for (int i = tid; i < width; i += 256) dst[i] = src[i];
+    }
+}
+
+__global__ void __launch_bounds__(256)
+capture_rows_batch_kernel(DflyQsaCaptureBatchArgs a) {
+    capture_rows_batch_stage(a, (int) blockIdx.x, (int) blockIdx.y, (int) threadIdx.x);
 }
 
 __device__ void conf_sigmoid_stage(const float* __restrict__ x, const float* __restrict__ w,
@@ -1928,6 +1987,79 @@ hc_norm_concat_batch_kernel(const float* __restrict__ h_norm, const float* __res
 }
 
 __global__ void __launch_bounds__(256)
+hc_norm_concat_pack_batch_kernel(const float* __restrict__ h_norm, const float* __restrict__ pe,
+                                 const float* __restrict__ embed_norm_w, uint16_t* __restrict__ act_out,
+                                 int S, int slot_r, int E, float eps) {
+    __shared__ float wsum[8];
+    const int b = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* h_row = h_norm + ((size_t) b * (size_t) S + (size_t) slot_r) * (size_t) E;
+    const float* pe_row = pe + (size_t) b * (size_t) E;
+    uint16_t* dst = act_out + (size_t) b * (size_t) (2 * E);
+    float ss = 0.0f;
+    for (int i = tid; i < E; i += 256) {
+        const float v = pe_row[i];
+        ss += v * v;
+        dst[i] = __bfloat16_as_ushort(__float2bfloat16_rn(h_row[i]));
+    }
+    ss = warp_sum(ss);
+    if (lane == 0) wsum[warp] = ss;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = lane < 8 ? wsum[lane] : 0.0f;
+        tot = warp_sum(tot);
+        if (lane == 0) wsum[0] = rsqrtf(tot / (float) E + eps);
+    }
+    __syncthreads();
+    const float rinv = wsum[0];
+    for (int i = tid; i < E; i += 256) {
+        dst[E + i] = __bfloat16_as_ushort(__float2bfloat16_rn(pe_row[i] * rinv * embed_norm_w[i]));
+    }
+}
+
+__global__ void __launch_bounds__(256)
+add3_conf_q81_batch_kernel(const float* __restrict__ z, const float* __restrict__ hc_down,
+                           const float* __restrict__ hc_o, float* __restrict__ hc_h_out,
+                           DflyQ81Block* __restrict__ xq_q81_out, const float* __restrict__ w,
+                           const float* __restrict__ b_bias, int S, int slot_r, int E,
+                           float* __restrict__ out_prob) {
+    __shared__ float wsum[8];
+    const int bi = (int) blockIdx.x;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const float* z_row = z + ((size_t) bi * (size_t) S + (size_t) slot_r) * (size_t) E;
+    const float* d_row = hc_down + (size_t) bi * (size_t) E;
+    const float* o_row = hc_o + (size_t) bi * (size_t) E;
+    float* h_dst = hc_h_out + (size_t) bi * (size_t) E;
+    DflyQ81Block* q_dst = xq_q81_out ? (xq_q81_out + (size_t) bi * (size_t) (E >> 5)) : nullptr;
+    float s = 0.0f;
+    for (int i = tid; i < E; i += 256) {
+        const float h = z_row[i] + d_row[i] + o_row[i];
+        h_dst[i] = h;
+        if (q_dst != nullptr) {
+            const float amax = warp_max(fabsf(h));
+            const float bsum = warp_sum(h);
+            const float d = q8_1_finite(amax / 127.0f);
+            const int blk = i >> 5;
+            q_dst[blk].qs[lane] = q8_1_quant(h, d, amax);
+            if (lane == 0) q_dst[blk].ds = q8_1_ds(d, bsum);
+        }
+        s += h * w[i];
+    }
+    s = warp_sum(s);
+    if (lane == 0) wsum[warp] = s;
+    __syncthreads();
+    if (tid == 0) {
+        float tot = b_bias[0];
+        for (int i = 0; i < 8; ++i) tot += wsum[i];
+        out_prob[bi] = 1.0f / (1.0f + expf(-tot));
+    }
+}
+
+__global__ void __launch_bounds__(256)
 add3_batch_kernel(const float* __restrict__ z, const float* __restrict__ hc_down,
                   const float* __restrict__ hc_o, float* __restrict__ out,
                   int S, int slot_r, int E) {
@@ -2168,9 +2300,10 @@ void dfly2_qsa_add3_conf_cond_pack(const float* z_row, const float* hc_down, con
                                    float* out_prob, int32_t* made_dev, float conf_clip, int step_idx,
                                    const int32_t* want_dev, uint64_t lm_handle, uint64_t next_step_handle,
                                    bool has_next, void* stream, float cum_clip,
-                                   const float* cum_clip_dev) {
+                                   const float* cum_clip_dev, void* xq_q81_out) {
     add3_conf_cond_pack_kernel<<<1, 256, 0, (cudaStream_t) stream>>>(
         z_row, hc_down, hc_o, hc_h_out, static_cast<uint16_t*>(act_bf16_out),
+        static_cast<DflyQ81Block*>(xq_q81_out),
         w, b, cols, out_prob, made_dev, conf_clip, cum_clip, cum_clip_dev, step_idx, want_dev,
         static_cast<cudaGraphConditionalHandle>(lm_handle),
         static_cast<cudaGraphConditionalHandle>(next_step_handle),
@@ -2186,6 +2319,12 @@ void dfly2_qsa_capture_row(const float* src_hidden, float* dst_hidden, int E,
     capture_row_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
         src_hidden, dst_hidden, E, sel0, sel1, sel2, sel3, sel4, dst_sel, cap, width);
     check_cuda("capture_row");
+}
+
+void dfly2_qsa_capture_rows_batch(const DflyQsaCaptureBatchArgs& args, void* stream) {
+    if (args.count <= 0) return;
+    capture_rows_batch_kernel<<<dim3(6u, (unsigned) args.count), 256, 0, (cudaStream_t) stream>>>(args);
+    check_cuda("capture_rows_batch");
 }
 
 void dfly2_qsa_conf_sigmoid(const float* x, const float* w, const float* b, int cols, float* out_prob, void* stream) {
@@ -2328,11 +2467,26 @@ void dfly2_qsa_hc_norm_concat_batch(const float* h_norm, const float* pe, const 
     check_cuda("hc_norm_concat_batch");
 }
 
+void dfly2_qsa_hc_norm_concat_pack_batch(const float* h_norm, const float* pe, const float* embed_norm_w,
+                                         void* act_bf16_out, int B, int S, int slot_r, int E, float eps, void* stream) {
+    hc_norm_concat_pack_batch_kernel<<<(unsigned) B, 256, 0, (cudaStream_t) stream>>>(
+        h_norm, pe, embed_norm_w, static_cast<uint16_t*>(act_bf16_out), S, slot_r, E, eps);
+    check_cuda("hc_norm_concat_pack_batch");
+}
+
 void dfly2_qsa_add3_batch(const float* z, const float* hc_down, const float* hc_o, float* out,
                           int B, int S, int slot_r, int E, void* stream) {
     add3_batch_kernel<<<dim3((unsigned) ((E + 255) / 256), (unsigned) B), 256, 0, (cudaStream_t) stream>>>(
         z, hc_down, hc_o, out, S, slot_r, E);
     check_cuda("add3_batch");
+}
+
+void dfly2_qsa_add3_conf_q81_batch(const float* z, const float* hc_down, const float* hc_o, float* hc_h_out,
+                                   void* xq_q81_out, const float* w, const float* b_bias,
+                                   int B, int S, int slot_r, int E, float* out_prob, void* stream) {
+    add3_conf_q81_batch_kernel<<<(unsigned) B, 256, 0, (cudaStream_t) stream>>>(
+        z, hc_down, hc_o, hc_h_out, static_cast<DflyQ81Block*>(xq_q81_out), w, b_bias, S, slot_r, E, out_prob);
+    check_cuda("add3_conf_q81_batch");
 }
 
 void dfly2_qsa_conf_batch(const float* x, const float* w, const float* b, int B, int E,
@@ -2365,6 +2519,10 @@ int dfly2_qsa_opt_head_splits(int batch_size, int max_splits) {
     if (sp < 1) sp = 1;
     if (sp > max_splits) sp = max_splits;
     return sp;
+}
+
+int dfly2_qsa_device_sm_count() {
+    return gqa_device_sm_count();
 }
 
 }  // namespace basalt::kernels

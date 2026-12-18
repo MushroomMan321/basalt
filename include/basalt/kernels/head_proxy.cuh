@@ -100,7 +100,7 @@ struct alignas(16) ScoreShared {
 
 // Tile `tile` (32 rows) by a block of 128 threads: four warps split the row length, lane = row.  Writes the tile's best
 // kPer approximate scores and the tile's softmax partial (max, sum of exp(score - max)).
-template <int N_IN, bool MAPPED, bool CACHE_L2 = false>
+template <int N_IN, bool MAPPED, bool CACHE_L2 = false, bool WANT_PART = true>
 __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, const uint4* __restrict__ wq,
                                            const uint32_t* __restrict__ sc, const X81* __restrict__ x, int n_rows,
                                            const int32_t* __restrict__ map, float2* __restrict__ cand,
@@ -112,18 +112,8 @@ __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, cons
     float (*red)[32] = sh.red;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
-    uint4 w[NW];
-    uint32_t s[NW];
-#pragma unroll
-    for (int j = 0; j < NW; ++j) {   // constant data: read before the wait
-        if constexpr (CACHE_L2) {
-            w[j] = __ldg(wq + base + (size_t) j * 32);
-            s[j] = __ldg(sc + base + (size_t) j * 32);
-        } else {
-            w[j] = __ldcs(wq + base + (size_t) j * 32);
-            s[j] = __ldcs(sc + base + (size_t) j * 32);
-        }
-    }
+    uint4 w_cur = CACHE_L2 ? __ldg(wq + base) : __ldcs(wq + base);
+    uint32_t s_cur = CACHE_L2 ? __ldg(sc + base) : __ldcs(sc + base);
     const int row = tile * 32 + lane;
     const int32_t id = (MAPPED && warp == 0 && row < n_rows) ? __ldg(map + row) : 0;
     pdl_wait();
@@ -135,14 +125,22 @@ __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, cons
         for (int i = 0; i < 8; ++i) sum = DP4A(0x01010101, q[i], sum);
         const float d8 = __low2float(x[tid].ds);
         xdd[tid] = d8;
-        xs[tid] = d8 * (float) sum;
+        xs[tid] = -1.5f * d8 * (float) sum;
     }
     __syncthreads();
     float acc = 0.0f;
-#pragma unroll
+#pragma unroll 1
     for (int j = 0; j < NW; ++j) {
+        uint4 w_nxt;
+        uint32_t s_nxt;
+        if (j + 1 < NW) {
+            w_nxt = CACHE_L2 ? __ldg(wq + base + (size_t) (j + 1) * 32) : __ldcs(wq + base + (size_t) (j + 1) * 32);
+            s_nxt = CACHE_L2 ? __ldg(sc + base + (size_t) (j + 1) * 32) : __ldcs(sc + base + (size_t) (j + 1) * 32);
+        }
         const int w4 = warp * NW + j;
-        const uint32_t ww[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
+        const uint32_t ww[4] = {w_cur.x, w_cur.y, w_cur.z, w_cur.w};
+        const float2 sg2 = __half22float2(*reinterpret_cast<const __half2*>(&s_cur));
+        const float sg_arr[2] = {sg2.x, sg2.y};
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int g = 2 * w4 + h;
@@ -156,22 +154,25 @@ __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, cons
                 P = DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
                 P = DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
             }
-            const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (s[j] >> 16) : (s[j] & 0xffff))));
-            acc += sg * (xdd[g] * (float) P - 1.5f * xs[g]);
+            acc = fmaf(sg_arr[h], fmaf(xdd[g], (float) P, xs[g]), acc);
         }
+        w_cur = w_nxt;
+        s_cur = s_nxt;
     }
     red[warp][lane] = acc;
     __syncthreads();
     if (warp != 0) return;
     float v = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
     if (row >= n_rows || id < 0) v = __int_as_float(0xff800000);
-    float m = v;
+    if constexpr (WANT_PART) {
+        float m = v;
 #pragma unroll
-    for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    float e = v > __int_as_float(0xff800000) ? __expf(v - m) : 0.0f;
+        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        float e = v > __int_as_float(0xff800000) ? __expf(v - m) : 0.0f;
 #pragma unroll
-    for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
-    if (lane == 0) part[tile] = make_float2(m, e);
+        for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+        if (lane == 0) part[tile] = make_float2(m, e);
+    }
     for (int k = 0; k < kPer; ++k) {
         float bv = v;
         int bi = lane;

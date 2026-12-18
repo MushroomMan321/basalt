@@ -2325,8 +2325,16 @@ __global__ void __launch_bounds__(256, 2) dtc_q6k_n32_2cta_kernel(const __grid_c
 #endif
 }
 
+static bool dense_tc_is_wide_sm120() {
+#if defined(BASALT_CUDA_CC) && BASALT_CUDA_CC == 121
+    return false;
+#else
+    return sm_count() > 96;
+#endif
+}
+
 static bool dense_tc_mtile_smem_x_on() {
-    return basalt::core::exp_flag("dense_tc_mtile_smem_x", 0.0) != 0.0;
+    return basalt::core::exp_flag("dense_tc_mtile_smem_x", dense_tc_is_wide_sm120() ? 1.0 : 0.0) != 0.0;
 }
 
 template<bool IS_PAIR>
@@ -2383,7 +2391,7 @@ __global__ void __launch_bounds__(256, 2) dense_tc_pair_mtile_kernel(const __gri
 }
 
 static int dense_tc_mtile_mode() {
-    return (int) basalt::core::exp_flag("dense_tc_mtile_2cta", 0.0);
+    return (int) basalt::core::exp_flag("dense_tc_mtile_2cta", dense_tc_is_wide_sm120() ? 1.0 : 0.0);
 }
 
 static int dense_tc_mtile_min_ncols() {

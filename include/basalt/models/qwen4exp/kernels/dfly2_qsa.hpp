@@ -159,6 +159,22 @@ void dfly2_qsa_hc_norm_concat(const float* h_norm_row, const float* pe, const fl
 void dfly2_qsa_hc_norm_concat_pack(const float* h_norm_row, const float* pe, const float* embed_norm_w,
                                    void* act_bf16_out, int E, float eps, void* stream);
 
+/// Calibrated correlated prefix survival lift for high-survival deep tail slots (step >= 3, S_{j-1} >= 0.55):
+/// P(s_j | s_{j-1}) = p_j + alpha * (1 - p_j) * S_{j-1}, while keeping slots 0..2 and low-survival prefixes
+/// exact so low-p_0 prose/conv/structured tails remain sharply pruned with zero wasted proposals.
+inline constexpr float kDflyQsaCorrSurvAlpha = 0.45f;
+inline constexpr float kDflyQsaCorrSurvGate = 0.55f;
+
+#ifdef __CUDACC__
+__host__ __device__
+#endif
+inline float dfly2_qsa_corr_surv_step(float prev_surv, float p_cur, int step_idx) {
+    if (step_idx <= 0) return p_cur;
+    if (step_idx < 3 || prev_surv < kDflyQsaCorrSurvGate) return prev_surv * p_cur;
+    const float p_cond = p_cur + kDflyQsaCorrSurvAlpha * (1.0f - p_cur) * prev_surv;
+    return prev_surv * p_cond;
+}
+
 /// Confidence head + CUDA Graph conditional update: writes prob to *out_prob, updates *made_dev,
 /// and invokes cudaGraphSetConditional on lm_handle (and optionally next_step_handle when step_idx + 1 < *want_dev).
 void dfly2_qsa_conf_cond(const float* x, const float* w, const float* b, int cols,
@@ -166,20 +182,37 @@ void dfly2_qsa_conf_cond(const float* x, const float* w, const float* b, int col
                          const int32_t* want_dev, uint64_t lm_handle, uint64_t next_step_handle,
                          bool has_next, void* stream, float cum_clip = 0.0f);
 
-/// Fused add3 (z + down + o -> h, optional BF16 pack -> act_bf16_out) + confidence head + CUDA Graph conditional update.
+/// Fused add3 (z + down + o -> h, optional BF16 pack -> act_bf16_out, optional Q8_1 quantize -> xq_q81_out) + confidence head + CUDA Graph conditional update.
 void dfly2_qsa_add3_conf_cond_pack(const float* z_row, const float* hc_down, const float* hc_o,
                                    float* hc_h_out, void* act_bf16_out,
                                    const float* w, const float* b, int cols,
                                    float* out_prob, int32_t* made_dev, float conf_clip, int step_idx,
                                    const int32_t* want_dev, uint64_t lm_handle, uint64_t next_step_handle,
                                    bool has_next, void* stream, float cum_clip = 0.0f,
-                                   const float* cum_clip_dev = nullptr);
+                                   const float* cum_clip_dev = nullptr, void* xq_q81_out = nullptr);
 
 /// Single-launch capture of one committed verify row's hidden state [E] + 5 QSA selection rows [width].
 void dfly2_qsa_capture_row(const float* src_hidden, float* dst_hidden, int E,
                            const int32_t* sel0, const int32_t* sel1, const int32_t* sel2,
                            const int32_t* sel3, const int32_t* sel4,
                            int32_t* dst_sel, int cap, int width, void* stream);
+
+/// Parameters for single-launch batched capture of up to 32 committed verify rows.
+struct DflyQsaCaptureBatchArgs {
+    static constexpr int kMaxItems = 32;
+    const float* src_hidden_base = nullptr;
+    const int32_t* sel_base[5] = {};
+    float* dst_hidden[kMaxItems] = {};
+    int32_t* dst_sel[kMaxItems] = {};
+    int32_t ver_row[kMaxItems] = {};
+    int32_t width[kMaxItems] = {};
+    int count = 0;
+    int E = 0;
+    int cap = 0;
+};
+
+/// Single-launch batched capture of `args.count` committed verify rows (hidden [E] + 5 QSA selection rows).
+void dfly2_qsa_capture_rows_batch(const DflyQsaCaptureBatchArgs& args, void* stream);
 
 /// Fused trunk Q split + Q RMSNorm + Q RoPE AND K RMSNorm + K RoPE in one launch (5 launches -> 1).
 void dfly2_qsa_qk_norm_rope(const float* q_raw, float* q_out, const float* q_norm,
@@ -217,9 +250,18 @@ void dfly2_qsa_gqa_attn_batch_dev(const float* q, const DflyQsaKvView* kv_views_
 void dfly2_qsa_hc_norm_concat_batch(const float* h_norm, const float* pe, const float* embed_norm_w,
                                     float* cat_out, int B, int S, int slot_r, int E, float eps, void* stream);
 
+/// Batched HC norm+concat+BF16 pack directly into act_bf16_out [B, 2*E] (eliminates cat_out roundtrip + wg::pack launch).
+void dfly2_qsa_hc_norm_concat_pack_batch(const float* h_norm, const float* pe, const float* embed_norm_w,
+                                         void* act_bf16_out, int B, int S, int slot_r, int E, float eps, void* stream);
+
 /// Batched HC 3-way residual add: out[b] = z[b*S + slot_r] + hc_down[b] + hc_o[b] for b in [0..B-1].
 void dfly2_qsa_add3_batch(const float* z, const float* hc_down, const float* hc_o, float* out,
                           int B, int S, int slot_r, int E, void* stream);
+
+/// Batched fused add3 + confidence sigmoid + optional Q8_1 quantization (3 launches -> 1).
+void dfly2_qsa_add3_conf_q81_batch(const float* z, const float* hc_down, const float* hc_o, float* hc_h_out,
+                                   void* xq_q81_out, const float* w, const float* b_bias,
+                                   int B, int S, int slot_r, int E, float* out_prob, void* stream);
 
 /// Batched confidence sigmoid: out_prob[b] = sigmoid(dot(x[b], w) + *b) for b in [0..B-1].
 void dfly2_qsa_conf_batch(const float* x, const float* w, const float* b, int B, int E,
@@ -238,8 +280,9 @@ void dfly2_qsa_gqa_attn_opt_dev(const float* q, const DflyQsaKvView& kv, const i
 /// Deterministic exact argmax over FP32 logits (lowest id wins ties).
 void dfly2_qsa_argmax_f32(const float* logits, int n_vocab, int32_t* out_id, void* stream);
 
-/// SM-aware split-K wave sizing for DFly2-QSA trunk and causal HC head sparse GQA.
+/// SM-aware split-K wave sizing for DFly2-QSA trunk and causal HC head sparse GQA, plus cached device SM count.
 int dfly2_qsa_opt_trunk_splits(int batch_size, int max_splits);
 int dfly2_qsa_opt_head_splits(int batch_size, int max_splits);
+int dfly2_qsa_device_sm_count();
 
 }  // namespace basalt::kernels

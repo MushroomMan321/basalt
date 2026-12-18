@@ -3410,13 +3410,15 @@ template<int TY, int K>
 void gu_stream(int64_t cap_entries, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L, float* gate,
                float* up) {
-    if (cap_entries < kStreamWide) launch_gu_stream<TY, K, 1>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    constexpr int64_t kCt2Min = (TY == 40 && K == 2048) ? 512 : kStreamWide;
+    if (cap_entries < kCt2Min) launch_gu_stream<TY, K, 1>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else launch_gu_stream<TY, K, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
 }
 template<int TY, int K>
 void down_stream(int64_t cap_entries, cudaStream_t s, bool chain, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L, float* out) {
-    if (cap_entries < kStreamWide) launch_down_stream<TY, K, 1>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    constexpr int64_t kCt2Min = (TY == 40 && K == 512) ? 512 : kStreamWide;
+    if (cap_entries < kCt2Min) launch_down_stream<TY, K, 1>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else launch_down_stream<TY, K, 2>(s, chain, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
 }  // namespace
@@ -3733,10 +3735,11 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 #undef GU_MIX_CASE
             default: basalt::log::error("basalt", "native_expert_grouped: gate %d / up %d", L.gu_type, L.up_type); std::exit(1);
         }
-    } else if (!v1 && !g_old_kernels && L.gu_type == 40 && cap_entries >= kStreamWide && cap_groups <= kNvMaxGroups &&
-               (L.n_embd == 2304 || L.n_embd == 2048) && L.n_ff % 16 == 0) {
+    } else if (!v1 && !g_old_kernels && L.gu_type == 40 && cap_groups <= kNvMaxGroups && L.n_ff % 16 == 0 &&
+               ((L.n_embd == 2304 && cap_entries >= kStreamWide) ||
+                (L.n_embd == 2048 && cap_entries >= 65))) {
         if (L.n_embd == 2304) launch_gu_stream<40, 2304, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-        else launch_gu_stream<40, 2048, 2>(s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        else gu_stream<40, 2048>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     } else if (!v1 && !g_old_kernels && L.gu_type == 46 && cap_groups <= kNvMaxGroups && L.n_embd == 2304 && L.n_ff % 16 == 0) {
         gu_stream<46, 2304>(cap_entries, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);   // every row count: its bits
     } else

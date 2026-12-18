@@ -447,13 +447,14 @@ DflyQsaSlotTap::DflyQsaSlotTap(DflyQsaSlotTap&& o) noexcept
     : device_(o.device_), E_(o.E_), cap_(o.cap_), layers_(o.layers_),
       hidden_(o.hidden_), sel_(o.sel_), valid_pos_(o.valid_pos_),
       sel_mask_(o.sel_mask_), sel_n_(o.sel_n_),
-      tau_ema_(o.tau_ema_), obs_windows_(o.obs_windows_) {
+      tau_ema_(o.tau_ema_), raw_tau_ema_(o.raw_tau_ema_), obs_windows_(o.obs_windows_) {
     o.device_ = -1;
     o.hidden_ = nullptr;
     o.sel_ = nullptr;
     o.valid_pos_ = -1;
     o.sel_mask_ = 0;
     o.tau_ema_ = kInitTauEma;
+    o.raw_tau_ema_ = kInitRawTauEma;
     o.obs_windows_ = 0;
 }
 
@@ -470,6 +471,7 @@ DflyQsaSlotTap& DflyQsaSlotTap::operator=(DflyQsaSlotTap&& o) noexcept {
         sel_mask_ = o.sel_mask_;
         sel_n_ = o.sel_n_;
         tau_ema_ = o.tau_ema_;
+        raw_tau_ema_ = o.raw_tau_ema_;
         obs_windows_ = o.obs_windows_;
         o.device_ = -1;
         o.hidden_ = nullptr;
@@ -477,6 +479,7 @@ DflyQsaSlotTap& DflyQsaSlotTap::operator=(DflyQsaSlotTap&& o) noexcept {
         o.valid_pos_ = -1;
         o.sel_mask_ = 0;
         o.tau_ema_ = kInitTauEma;
+        o.raw_tau_ema_ = kInitRawTauEma;
         o.obs_windows_ = 0;
     }
     return *this;
@@ -519,6 +522,7 @@ void DflyQsaSlotTap::invalidate() {
     sel_mask_ = 0;
     sel_n_.fill(0);
     tau_ema_ = kInitTauEma;
+    raw_tau_ema_ = kInitRawTauEma;
     obs_windows_ = 0;
 }
 
@@ -891,7 +895,12 @@ bool DflyQsaRunner::init_nvfp4_scratch(std::string& err) {
     if (!hc_aux_stream_) {
         cudaStream_t aux = nullptr;
         cudaEvent_t ev_f = nullptr, ev_j = nullptr;
-        if (cudaStreamCreateWithFlags(&aux, cudaStreamNonBlocking) == cudaSuccess &&
+        int least_p = 0, greatest_p = 0;
+        const bool hi_prio = cudaDeviceGetStreamPriorityRange(&least_p, &greatest_p) == cudaSuccess;
+        const cudaError_t se = hi_prio
+            ? cudaStreamCreateWithPriority(&aux, cudaStreamNonBlocking, greatest_p)
+            : cudaStreamCreateWithFlags(&aux, cudaStreamNonBlocking);
+        if (se == cudaSuccess &&
             cudaEventCreateWithFlags(&ev_f, cudaEventDisableTiming) == cudaSuccess &&
             cudaEventCreateWithFlags(&ev_j, cudaEventDisableTiming) == cudaSuccess) {
             hc_aux_stream_ = aux;
@@ -1280,15 +1289,29 @@ bool DflyQsaRunner::draft_batch(const DflyQsaSlotTap* const* taps, const int32_t
                         return false;
                     continue;
                 }
+                const int dev_sms = bk::dfly2_qsa_device_sm_count();
+                float batch_tau_sum = 0.0f;
+                int batch_min_obs = taps[active[off]]->obs_windows();
+                int64_t batch_min_pos = pos[active[off]];
+                for (int b = 0; b < B; ++b) {
+                    const int idx = active[off + (size_t) b];
+                    batch_tau_sum += taps[idx]->raw_tau_ema();
+                    batch_min_obs = std::min(batch_min_obs, taps[idx]->obs_windows());
+                    batch_min_pos = std::min(batch_min_pos, pos[idx]);
+                }
+                const float batch_tau_mean = batch_tau_sum / (float) B;
                 const int batch_cap = (adaptive_opt_ && !max_drafts_override_)
-                    ? dfly2_qsa_regime_policy(B, 0, DflyQsaSlotTap::kInitTauEma, 0).max_drafts
+                    ? dfly2_qsa_regime_policy(B, batch_min_pos, batch_tau_mean, batch_min_obs, dev_sms).max_drafts
                     : max_drafts_cap_;
+                int slot_cap[kMaxBatch] = {};
                 int max_want = 0;
                 int layer_int8[kDflyQsaLayers] = {};
                 bool mixed_kv = false;
                 for (int b = 0; b < B; ++b) {
                     const int idx = active[off + (size_t) b];
-                    const int want_b = std::min({max_drafts[idx], kDflyQsaDrafts, batch_cap});
+                    const int cap_b = batch_cap;
+                    slot_cap[b] = cap_b;
+                    const int want_b = std::min({max_drafts[idx], kDflyQsaDrafts, cap_b});
                     if (want_b > max_want) max_want = want_b;
                     b_meta_h_->anchors[b] = anchors[idx];
                     b_meta_h_->base_pos[b] = rope_offsets[idx] + (int32_t) pos[idx];
@@ -1309,7 +1332,11 @@ bool DflyQsaRunner::draft_batch(const DflyQsaSlotTap* const* taps, const int32_t
                         else if (layer_int8[li] != (kv.kv_int8 ? 1 : 0)) mixed_kv = true;
                     }
                 }
-                if (mixed_kv || max_want <= 0) {
+                if (max_want <= 0) {
+                    for (int b = 0; b < B; ++b) made_out[active[off + (size_t) b]] = 0;
+                    continue;
+                }
+                if (mixed_kv) {
                     for (int b = 0; b < B; ++b) {
                         const int idx = active[off + (size_t) b];
                         if (!draft(*taps[idx], anchors[idx], pos[idx], max_drafts[idx], *ss[idx],
@@ -1448,8 +1475,8 @@ bool DflyQsaRunner::draft_batch(const DflyQsaSlotTap* const* taps, const int32_t
                         const int slot_r = j + 1;
                         const int32_t* prev_toks = (j == 0) ? b_meta_d_->anchors : (b_ids_d_ + (size_t) (j - 1) * (size_t) kMaxBatch);
                         w_->embed()->gather_dev(prev_toks, B, b_pe_, stream);
-                        bk::dfly2_qsa_hc_norm_concat_batch(b_h_norm_, b_pe_, w_->hc_embed_norm, b_cat_, B, S, slot_r, E, eps, stream);
-                        wg::pack(b_cat_, 2 * E, 2 * E, B, b_wg_act_a_, stream);
+                        bk::dfly2_qsa_hc_norm_concat_pack_batch(b_h_norm_, b_pe_, w_->hc_embed_norm, b_wg_act_a_,
+                                                                B, S, slot_r, E, eps, stream);
                         if (par_hc) {
                             cudaStream_t aux = static_cast<cudaStream_t>(hc_aux_stream_);
                             cudaEvent_t ev_f = static_cast<cudaEvent_t>(hc_fork_ev_);
@@ -1546,16 +1573,18 @@ bool DflyQsaRunner::draft_batch(const DflyQsaSlotTap* const* taps, const int32_t
                                 wg::gemm(ho, b_wg_act_a_, B, b_wg_ws_, stream);
                             }
                         }
-                        bk::dfly2_qsa_add3_batch(b_z_, b_hc_down_, b_hc_o_, b_hc_h_, B, S, slot_r, E, stream);
-                        bk::dfly2_qsa_conf_batch(b_hc_h_, w_->conf_w, w_->conf_b, B, E,
-                                                 b_conf_d_ + (size_t) j * (size_t) kMaxBatch, stream);
                         int32_t* dst_ids = b_ids_d_ + (size_t) j * (size_t) kMaxBatch;
                         if (head_screen_) {
-                            bk::native_quantize_q8_1(b_hc_h_, b_head_xq_, E, B, stream);
+                            bk::dfly2_qsa_add3_conf_q81_batch(b_z_, b_hc_down_, b_hc_o_, b_hc_h_, b_head_xq_,
+                                                              w_->conf_w, w_->conf_b, B, S, slot_r, E,
+                                                              b_conf_d_ + (size_t) j * (size_t) kMaxBatch, stream);
                             bk::PdlScope pdl(screen_pdl_, true);
                             bk::q80_screen_top1_batch(head_screen_, w_->head()->weights(), b_head_xq_,
                                                       E, lm_rows, B, b_logits_, dst_ids, stream);
                         } else {
+                            bk::dfly2_qsa_add3_batch(b_z_, b_hc_down_, b_hc_o_, b_hc_h_, B, S, slot_r, E, stream);
+                            bk::dfly2_qsa_conf_batch(b_hc_h_, w_->conf_w, w_->conf_b, B, E,
+                                                     b_conf_d_ + (size_t) j * (size_t) kMaxBatch, stream);
                             {
                                 bk::PdlScope pdl(true, true);
                                 wg::pack(b_hc_h_, E, E, B, b_wg_act_a_, stream);
@@ -1636,16 +1665,16 @@ bool DflyQsaRunner::draft_batch(const DflyQsaSlotTap* const* taps, const int32_t
                 // 6. Apply per-stream max_drafts and confidence clipping on host + update stats.
                 for (int b = 0; b < B; ++b) {
                     const int idx = active[off + (size_t) b];
-                    const int want_b = std::min({max_drafts[idx], kDflyQsaDrafts, batch_cap});
+                    const int want_b = std::min({max_drafts[idx], kDflyQsaDrafts, slot_cap[b]});
                     const float eff_cum = (adaptive_opt_ && !cum_clip_override_)
-                        ? dfly2_qsa_regime_policy(B, pos[idx], taps[idx]->tau_ema(), taps[idx]->obs_windows()).cum_clip
+                        ? dfly2_qsa_regime_policy(B, pos[idx], taps[idx]->tau_ema(), taps[idx]->obs_windows(), dev_sms).cum_clip
                         : cum_clip_;
                     int m = 0;
                     float cum = 1.0f;
                     float exp_prev = 1.0f;
                     for (int j = 0; j < want_b; ++j) {
                         const float c = b_conf_h_[(size_t) j * (size_t) kMaxBatch + (size_t) b];
-                        cum *= c;
+                        cum = bk::dfly2_qsa_corr_surv_step(cum, c, j);
                         bool cum_ok = true;
                         if (eff_cum > 0.0f) {
                             cum_ok = (cum >= eff_cum);
@@ -1896,7 +1925,8 @@ bool DflyQsaRunner::draft_begin(const DflyQsaSlotTap& tap, int32_t anchor, int64
                                w_->hc_gate_fp4.active() && w_->hc_up_fp4.active() && w_->hc_down_fp4.active() &&
                                w_->hc_q_in_fp4.active() && w_->hc_o_proj_fp4.active();
         if (can_graph) {
-            const DflyQsaRegimeDecision reg = dfly2_qsa_regime_policy(1, pos, tap.tau_ema(), tap.obs_windows());
+            const DflyQsaRegimeDecision reg = dfly2_qsa_regime_policy(
+                1, pos, tap.tau_ema(), tap.obs_windows(), bk::dfly2_qsa_device_sm_count());
             const int eff_want = (adaptive_opt_ && !max_drafts_override_)
                 ? std::min({max_drafts, kDflyQsaDrafts, reg.max_drafts})
                 : want;
@@ -2095,7 +2125,8 @@ bool DflyQsaRunner::draft_begin(const DflyQsaSlotTap& tap, int32_t anchor, int64
                             w_->conf_w, w_->conf_b, E, &out_d_->conf[j], &out_d_->made, d.conf_clip,
                             j, &meta_d_->want, static_cast<uint64_t>(h_lm[j]),
                             (j + 1 < kDflyQsaDrafts) ? static_cast<uint64_t>(h_step[j + 1]) : 0ull,
-                            (j + 1 < kDflyQsaDrafts), stream, cum_clip_, &meta_d_->cum_clip);
+                            (j + 1 < kDflyQsaDrafts), stream, cum_clip_, &meta_d_->cum_clip,
+                            head_screen_ ? head_xq_ : nullptr);
                     };
                     auto emit_lm_step = [&](int j) {
                         const basalt::core::NativeHead* head = w_->head();
@@ -2108,25 +2139,23 @@ bool DflyQsaRunner::draft_begin(const DflyQsaSlotTap& tap, int32_t anchor, int64
                             call.m[0] = wg_mat(lm_fp4_, lm_rows, head_logits_, lm_rows);
                             wg::gemm(call, wg_act_lm_, 1, wg_ws_, stream);
                             bk::dfly2_qsa_argmax_f32(head_logits_, lm_rows, dst_id, stream);
+                        } else if (head_screen_) {
+                            bk::PdlScope pdl(screen_pdl_, true);
+                            bk::q80_screen_top1(head_screen_, head->weights(), head_xq_, E, lm_rows,
+                                                head_logits_, dst_id, stream);
                         } else {
                             bk::native_quantize_q8_1(hc_h_, head_xq_, E, 1, stream);
-                            if (head_screen_) {
-                                bk::PdlScope pdl(screen_pdl_, true);
-                                bk::q80_screen_top1(head_screen_, head->weights(), head_xq_, E, lm_rows,
-                                                    head_logits_, dst_id, stream);
-                            } else {
-                                if (lm_q4_)
-                                    bk::native_q4_0_mmvq(lm_q4_, head_xq_, head_logits_, E, lm_rows, 1, stream);
-                                else if (head->type() == 13 && bk::q5k_head_supported(E, 1))
-                                    bk::q5k_head_mmvq(head->weights(), head_xq_, head_logits_, E, lm_rows, 1, stream);
-                                else if (head->type() == 14 && bk::q6k_head_supported(E, 1))
-                                    bk::q6k_head_mmvq(head->weights(), head_xq_, head_logits_, E, lm_rows, 1, stream);
-                                else if (head->planes())
-                                    bk::q80p_mmvq(head->weights(), head_xq_, head_logits_, E, lm_rows, 1, stream);
-                                else
-                                    bk::native_mmvq(head->type(), head->weights(), head_xq_, head_logits_, E, lm_rows, 1, stream);
-                                bk::dfly2_qsa_argmax_f32(head_logits_, lm_rows, dst_id, stream);
-                            }
+                            if (lm_q4_)
+                                bk::native_q4_0_mmvq(lm_q4_, head_xq_, head_logits_, E, lm_rows, 1, stream);
+                            else if (head->type() == 13 && bk::q5k_head_supported(E, 1))
+                                bk::q5k_head_mmvq(head->weights(), head_xq_, head_logits_, E, lm_rows, 1, stream);
+                            else if (head->type() == 14 && bk::q6k_head_supported(E, 1))
+                                bk::q6k_head_mmvq(head->weights(), head_xq_, head_logits_, E, lm_rows, 1, stream);
+                            else if (head->planes())
+                                bk::q80p_mmvq(head->weights(), head_xq_, head_logits_, E, lm_rows, 1, stream);
+                            else
+                                bk::native_mmvq(head->type(), head->weights(), head_xq_, head_logits_, E, lm_rows, 1, stream);
+                            bk::dfly2_qsa_argmax_f32(head_logits_, lm_rows, dst_id, stream);
                         }
                     };
 

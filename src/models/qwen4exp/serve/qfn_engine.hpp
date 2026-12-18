@@ -538,6 +538,7 @@ private:
     uint64_t dfly_req_seq_{};
     bool dfly_wait_done(std::string& e);
     bool dfly_capture_row(int b, int ver_row, int64_t committed_pos, std::string& e);
+    bool dfly_capture_rows_batch(const int* bs, const int* ver_rows, const int64_t* committed_pos, int count, std::string& e);
     void dfly_invalidate_slot(int b);
     void dfly_timing_on_prompt_end();
     void dfly_timing_on_turn_end(uint64_t req_id, const char* trigger);

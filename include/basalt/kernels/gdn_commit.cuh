@@ -39,7 +39,7 @@ struct CommitPre {
     float k[MAXT], v[MAXT], g[MAXT], b[MAXT];
 };
 
-template <int MAXT>
+template <int MAXT, bool STREAM_L2 = false>
 __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT>& p) {
     const int l = i / per_layer, j = i - l * per_layer;
     const int head = j >> 2, cblk = j & 3;
@@ -62,11 +62,14 @@ __device__ __forceinline__ void commit_pre_load(const GdnCommitLayers& a, int pe
     const float* base = a.state + (size_t) l * a.state_stride + ((size_t) (threadIdx.y * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) p.s[r] = base[r * row_stride];
+    for (int r = 0; r < RPG; ++r) {
+        if constexpr (STREAM_L2) p.s[r] = __ldcs(base + r * row_stride);
+        else p.s[r] = base[r * row_stride];
+    }
 }
 
 // The step-commit math (gdn_step_commit_block) on registers loaded earlier, every token's inputs up front.
-template <int MAXT>
+template <int MAXT, bool STREAM_L2 = false>
 __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per_layer, int n, int i, CommitPre<MAXT>& p) {
     __shared__ float sk[MAXT][S];
     __shared__ float red[2][RG][32];
@@ -100,25 +103,28 @@ __device__ __forceinline__ void commit_pre_run(const GdnCommitLayers& a, int per
     float* base = a.state + (size_t) l * a.state_stride + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) base[r * row_stride] = p.s[r];
+    for (int r = 0; r < RPG; ++r) {
+        if constexpr (STREAM_L2) __stcs(base + r * row_stride, p.s[r]);
+        else base[r * row_stride] = p.s[r];
+    }
 }
 
 // The grid-stride items with the next state item's loads issued before the current item runs (n <= MAXT rows).
-template <int MAXT>
+template <int MAXT, bool STREAM_L2 = false>
 __device__ __forceinline__ void commit_layers_body(const GdnCommitLayers& a, int n, int conv_blocks) {
     const int per_state = a.h_v * (S / 32), per_layer = per_state + conv_blocks, total = per_layer * a.n_layers;
     const int step = gridDim.x;
     CommitPre<MAXT> cur, nxt;
     const bool states = a.conv_only == 0;
     bool cur_state = states && (int) blockIdx.x < total && (int) blockIdx.x % per_layer < per_state;
-    if (cur_state) commit_pre_load(a, per_layer, n, blockIdx.x, cur);
+    if (cur_state) commit_pre_load<MAXT, STREAM_L2>(a, per_layer, n, blockIdx.x, cur);
     for (int i = blockIdx.x; i < total; i += step) {
         const int in = i + step;
         const bool next_state = states && in < total && in % per_layer < per_state;
         if (!states && i % per_layer < per_state) continue;   // the state was written by its window
-        if (next_state) commit_pre_load(a, per_layer, n, in, nxt);
+        if (next_state) commit_pre_load<MAXT, STREAM_L2>(a, per_layer, n, in, nxt);
         if (cur_state) {
-            commit_pre_run(a, per_layer, n, i, cur);
+            commit_pre_run<MAXT, STREAM_L2>(a, per_layer, n, i, cur);
         } else {
             const int l = i / per_layer, j = i - l * per_layer;
             gdn_conv_commit_n(a.state + (size_t) l * a.state_stride + (size_t) S * a.h_v * S,
