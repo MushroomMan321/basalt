@@ -64,10 +64,61 @@ inline constexpr int kDsaSplitRowFloats = 258;  // 256 acc + m_max + l_sum
 /// Sparse NoPE MQA attention (`16 Q heads / 1 KV head`, `head_dim = 256`, `scale = 1/16`)
 /// reading exclusively from gathered `topk_indices` in the 528B FP8 KV cache.
 /// When `split_scratch != nullptr` (sized `num_tokens * 16 * kDsaSplitK * kDsaSplitRowFloats` floats) and
-/// `topk >= 256`, uses 8-way Split-K FlashDecoding across 128..512 CTAs for full Blackwell SM saturation.
+/// `topk >= 256`, uses 8-way Split-K FlashDecoding across 128..2048 CTAs for full Blackwell SM saturation.
 void launch_dsa_sparse_mqa_attn(
     const __nv_bfloat16* q_mqa,
     const uint8_t* kv_cache_528,
+    const int32_t* topk_indices,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int topk,
+    cudaStream_t stream,
+    float* split_scratch = nullptr);
+
+/// Multi-session DSA cache table (up to 4 concurrent sessions, passed by value) for single-launch batched DSA.
+struct DsaBatchCaches {
+    uint8_t* idx_k[4] = {};   // per-session 132B indexer K cache
+    uint8_t* kv[4] = {};      // per-session 528B FP8 KV cache (or BF16 KV ptr for MTP)
+    int32_t row_end[4] = {};  // cumulative token row end for session 0..3
+    int n_sessions = 1;
+};
+
+void launch_dsa_indexer_prep_cache_batch(
+    const __nv_bfloat16* q_idx,
+    const __nv_bfloat16* k_idx,
+    const __nv_bfloat16* w_idx,
+    const float* k_norm_w,
+    const float* k_norm_b,
+    const int32_t* slot_mapping,
+    uint8_t* q_idx_fp8,
+    float* w_eff_out,
+    DsaBatchCaches caches,
+    int num_tokens,
+    float k_norm_eps,
+    float amax_floor,
+    cudaStream_t stream);
+
+void launch_dsa_kv_write_528_batch(
+    const __nv_bfloat16* k_mqa,
+    const __nv_bfloat16* v_mqa,
+    const int32_t* slot_mapping,
+    DsaBatchCaches caches,
+    int num_tokens,
+    cudaStream_t stream);
+
+void launch_dsa_indexer_score_batch(
+    const uint8_t* q_idx_fp8,
+    const float* w_eff,
+    DsaBatchCaches caches,
+    const int32_t* seq_lens,
+    float* scores_out,
+    int num_tokens,
+    int max_seq_len,
+    cudaStream_t stream);
+
+void launch_dsa_sparse_mqa_attn_batch(
+    const __nv_bfloat16* q_mqa,
+    DsaBatchCaches caches,
     const int32_t* topk_indices,
     __nv_bfloat16* out,
     int num_tokens,

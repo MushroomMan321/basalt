@@ -43,4 +43,47 @@ void launch_mxfp8_dequant_to_bf16(
     int K,
     cudaStream_t stream);
 
+/// Pack a BF16 weight matrix [N, K] -> Basalt block_mxfp8 [N, (K/128)*132] (1x32 UE8M0 + E4M3).
+void launch_bf16_to_mxfp8_pack(
+    const __nv_bfloat16* w_bf16,
+    uint8_t* w_mxfp8,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+/// Fused dynamic 1x32 MXFP8 activation quantization + multi-token weight-reusing block_mxfp8 GEMV:
+///   Y[T, N] = quant_1x32(X_bf16[T, K]) @ W_mxfp8[N, K]^T -> BF16
+/// Eliminates the separate quant_act kernel launch and uses 2-block-unrolled coalesced __ldcs loads.
+/// When `clamp_relu2_scale > 0.0f`, fuses `relu(s * tanh(y / s))^2` directly into the BF16 epilogue.
+void launch_mxfp8_linear_fused_bf16(
+    const __nv_bfloat16* x_bf16,
+    const uint8_t* w_mxfp8,
+    __nv_bfloat16* y_bf16,
+    int num_tokens,
+    int N,
+    int K,
+    float clamp_relu2_scale,
+    cudaStream_t stream);
+
+/// Native Blackwell (`sm_120a`/`sm_121a`) block-scaled MXFP8 Tensor Core linear (`kind::mxf8f6f4.block_scale.m16n8k32`)
+/// with PDL-overlapped 1x32 activation quantization, 128-bit `uint4` 4-block streaming (2-stage `cp.async.cg` for
+/// small-N), ticketed Split-K (zero separate reduction launch), and optional Clamped-ReLU^2 epilogue for T = 1..16.
+/// - `act_u32_scratch`:  at least `num_tokens * (K / 4)` uint32s (16B aligned)
+/// - `act_scale_scratch`: at least `num_tokens * (K / 128)` uint32s (16B aligned)
+/// - `splitk_scratch`:   at least `4 * num_tokens * N` floats
+/// - `tickets_scratch`:  zero-initialized buffer of at least `2 * ((N + 15) / 16)` int32s (auto-reset to 0 per launch)
+void launch_mxfp8_linear_mma_bf16(
+    const __nv_bfloat16* x_bf16,
+    const uint8_t* w_mxfp8,
+    __nv_bfloat16* y_bf16,
+    int num_tokens,
+    int N,
+    int K,
+    float clamp_relu2_scale,
+    uint32_t* act_u32_scratch,
+    uint32_t* act_scale_scratch,
+    float* splitk_scratch,
+    int32_t* tickets_scratch,
+    cudaStream_t stream);
+
 }  // namespace basalt::models::nemochonk

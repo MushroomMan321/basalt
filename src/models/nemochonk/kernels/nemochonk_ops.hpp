@@ -97,6 +97,7 @@ void launch_dsa_kv_write_bf16(
     cudaStream_t stream);
 
 /// Sparse NoPE MQA attention (`16Q/1KV, d=256, scale=1/16`) over MTP's BF16 KV cache.
+/// When `split_scratch != nullptr` (sized `num_tokens * 16 * 8 * 258` floats), uses 8-way Split-K (128 CTAs/token).
 void launch_dsa_sparse_mqa_attn_bf16(
     const __nv_bfloat16* q_mqa,
     const __nv_bfloat16* kv_cache_bf16,
@@ -104,6 +105,42 @@ void launch_dsa_sparse_mqa_attn_bf16(
     __nv_bfloat16* out,
     int num_tokens,
     int topk,
+    cudaStream_t stream,
+    float* split_scratch = nullptr);
+
+/// Multi-session BF16 KV table for batched MTP.0 DSA (up to 4 concurrent sessions).
+struct MtpKvBatchCaches {
+    __nv_bfloat16* kv[4] = {};
+    int32_t row_end[4] = {};
+    int n_sessions = 1;
+};
+
+void launch_dsa_kv_write_bf16_batch(
+    const __nv_bfloat16* k_mqa,
+    const __nv_bfloat16* v_mqa,
+    const int32_t* slot_mapping,
+    MtpKvBatchCaches caches,
+    int num_tokens,
+    cudaStream_t stream);
+
+void launch_dsa_sparse_mqa_attn_bf16_batch(
+    const __nv_bfloat16* q_mqa,
+    MtpKvBatchCaches caches,
+    const int32_t* topk_indices,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int topk,
+    cudaStream_t stream,
+    float* split_scratch = nullptr);
+
+/// Blackwell CUDA Graph Conditional IF controller for B=1 MTP drafting: evaluates `prod_{i=0..step} conf[i] >= thresh`,
+/// sets `h_next` (1 = continue drafting, 0 = skip remaining steps), and marks skipped steps `step+1..max_d-1` as `-1.0f`.
+bool launch_mtp_draft_cond(
+    float* conf,
+    int step,
+    int max_d,
+    float thresh,
+    unsigned long long h_next,
     cudaStream_t stream);
 
 /// FP32 argmax over [num_tokens, vocab_size] logits -> `out_ids[num_tokens]`.
@@ -112,6 +149,38 @@ void launch_argmax_f32(
     int32_t* out_ids,
     int num_tokens,
     int vocab_size,
+    cudaStream_t stream);
+
+/// FP32 argmax + calibrated top-1 softmax probability over [num_tokens, vocab_size] logits.
+void launch_argmax_softmax_f32(
+    const float* logits,
+    int32_t* out_ids,
+    float* out_probs,
+    int num_tokens,
+    int vocab_size,
+    cudaStream_t stream);
+
+/// Vectorized 128-bit BF16 GEMV for small decode windows (`T = 1..4`):
+///   Y_bf16[T, N] = X_bf16[T, K] @ W_bf16[N, K]^T   (FP32 accumulation, optional Clamped-ReLU^2 epilogue).
+void launch_bf16_gemv_bf16(
+    const __nv_bfloat16* x_bf16,
+    const __nv_bfloat16* w_bf16,
+    __nv_bfloat16* y_bf16,
+    int num_tokens,
+    int N,
+    int K,
+    float clamp_relu2_scale,
+    cudaStream_t stream);
+
+/// Vectorized 128-bit BF16->FP32 GEMV for `output.weight` and router (`T = 1..4`):
+///   Y_f32[T, N] = X_bf16[T, K] @ W_bf16[N, K]^T   (FP32 accumulation).
+void launch_bf16_gemv_f32(
+    const __nv_bfloat16* x_bf16,
+    const __nv_bfloat16* w_bf16,
+    float* y_f32,
+    int num_tokens,
+    int N,
+    int K,
     cudaStream_t stream);
 
 }  // namespace basalt::models::nemochonk

@@ -57,4 +57,70 @@ void launch_gdp_rollback(
     int conv_elems,
     cudaStream_t stream);
 
+/// Fast full-GPU GDP pipeline reading directly from strided `gdp_in_buf` (`[T, in_stride]`):
+///  1. Causal depthwise conv1d + SiLU (reads directly at stride `in_stride`, zero `cudaMemcpy2DAsync`!)
+///  2. Parallel per-(head, tok) L2-norm of q/k[0..2] + decay/beta gate prep (FP32)
+///  3. Zero-sync warp-per-vrow rank-3 Householder state update (head-major contiguous for T > 4!)
+///  4. Group RMSNorm over v_dim=64 -> BF16 `[T, n_heads * 64]`.
+/// Scratch sizes:
+///  - `qkv_silu`: `[T, d_conv]` BF16
+///  - `vz_hm`: `[T, n_heads * 4 * 64]` BF16 (head-major [head, T, 4, 64] staging for T > 4; optional when T <= 4)
+///  - `qk_norm_f32`: `[T, n_heads * 4 * 128]` FP32
+///  - `gates_f32`: `[T, n_heads * 4]` FP32
+///  - `gated_out_f32`: `[T, n_heads * 64]` FP32
+void launch_gdp_rank3_fast(
+    const __nv_bfloat16* gdp_in_buf,
+    int in_stride,
+    const __nv_bfloat16* conv_w,
+    __nv_bfloat16* conv_state,
+    __nv_bfloat16* conv_snapshots,
+    const float* a_log,
+    const float* dt_bias,
+    const float* o_norm_w,
+    float* ssm_state,
+    float* ssm_snapshots,
+    __nv_bfloat16* qkv_silu,
+    __nv_bfloat16* vz_hm,
+    float* qk_norm_f32,
+    float* gates_f32,
+    float* gated_out_f32,
+    __nv_bfloat16* out,
+    int num_tokens,
+    int n_heads,
+    int d_conv,
+    float norm_eps,
+    cudaStream_t stream);
+
+struct GdpBatchSlot {
+    float* ssm_state;
+    float* ssm_snapshots;
+    __nv_bfloat16* conv_state;
+    __nv_bfloat16* conv_snapshots;
+};
+
+struct GdpBatchSlots {
+    GdpBatchSlot s[4];
+};
+
+/// Batched multi-slot GDP decode/verify (1..4 equal-length slots, Ts <= 4) in 3 single grid-z launches (zero H2D).
+void launch_gdp_rank3_fast_batch(
+    const __nv_bfloat16* gdp_in_buf,
+    int in_stride,
+    const __nv_bfloat16* conv_w,
+    const float* a_log,
+    const float* dt_bias,
+    const float* o_norm_w,
+    GdpBatchSlots slots,
+    int n_slots,
+    int tokens_per_slot,
+    __nv_bfloat16* qkv_silu,
+    float* qk_norm_f32,
+    float* gates_f32,
+    float* gated_out_f32,
+    __nv_bfloat16* out,
+    int n_heads,
+    int d_conv,
+    float norm_eps,
+    cudaStream_t stream);
+
 }  // namespace basalt::models::nemochonk

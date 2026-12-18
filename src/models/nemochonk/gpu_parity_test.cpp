@@ -449,13 +449,40 @@ bool test_latent_moe() {
     cudaDeviceSynchronize();
 
     auto ey = compare_f32(from_dev(d_y, 4 * 768), ref_y);
-    std::printf("[latent_moe] router id_diff=%d/40 w_rel=%.2e | mxfp4_expert rel=%.2e max=%.2e cos=%.6f\n",
-                id_mismatch, ew.rel_l2, ey.rel_l2, ey.max_abs, ey.cos_sim);
+
+    // Also test Grouped Blackwell Tensor Core MXFP4 MMA path (T=4 sharing 1 expert -> batch-width invariance!)
+    const uint8_t* exp_tab_h[1] = {d_blob};
+    const uint8_t** d_exp_tab = to_dev(std::vector<const uint8_t*>(exp_tab_h, exp_tab_h + 1));
+    std::vector<int32_t> g_ids(4, 0);
+    int32_t* d_gids = to_dev(g_ids);
+    int32_t *d_teid = nullptr, *d_tstart = nullptr, *d_tcnt = nullptr, *d_ntiles = nullptr;
+    int32_t *d_stok = nullptr, *d_spair = nullptr;
+    float *d_sw = nullptr, *d_yg = nullptr;
+    cudaMalloc(&d_teid, 4 * sizeof(int32_t));
+    cudaMalloc(&d_tstart, 4 * sizeof(int32_t));
+    cudaMalloc(&d_tcnt, 4 * sizeof(int32_t));
+    cudaMalloc(&d_ntiles, sizeof(int32_t));
+    cudaMalloc(&d_stok, 4 * sizeof(int32_t));
+    cudaMalloc(&d_spair, 4 * sizeof(int32_t));
+    cudaMalloc(&d_sw, 4 * sizeof(float));
+    cudaMalloc(&d_yg, 4 * 768 * sizeof(float));
+    cudaMemset(d_yg, 0, 4 * 768 * sizeof(float));
+    launch_latent_moe_group_tiles(d_gids, d_ones, 4, 1, 1, kMoeDecodeTileM, d_teid, d_tstart, d_tcnt, d_ntiles, d_stok, d_spair, d_sw, nullptr);
+    launch_mxfp4_grouped_w1_mma(d_exp_tab, d_teid, d_tstart, d_tcnt, d_ntiles, d_stok, d_spair, d_hlat, d_mid, 4, kMoeDecodeTileM, 768, 4096, 16.0f, nullptr);
+    launch_mxfp4_grouped_w2_mma(d_exp_tab, b1.size(), d_teid, d_tstart, d_tcnt, d_ntiles, d_stok, d_spair, d_sw, d_mid, d_yg, 4, kMoeDecodeTileM, 768, 4096, nullptr);
+    cudaDeviceSynchronize();
+    auto eyg = compare_f32(from_dev(d_yg, 4 * 768), ref_y);
+    cudaFree(d_exp_tab); cudaFree(d_gids); cudaFree(d_teid); cudaFree(d_tstart);
+    cudaFree(d_tcnt); cudaFree(d_ntiles); cudaFree(d_stok); cudaFree(d_spair);
+    cudaFree(d_sw); cudaFree(d_yg);
+
+    std::printf("[latent_moe] router id_diff=%d/40 w_rel=%.2e | mxfp4_t1 rel=%.2e cos=%.6f | grouped_mma rel=%.2e cos=%.6f\n",
+                id_mismatch, ew.rel_l2, ey.rel_l2, ey.cos_sim, eyg.rel_l2, eyg.cos_sim);
 
     cudaFree(d_rl); cudaFree(d_rb); cudaFree(d_ids); cudaFree(d_w);
     cudaFree(d_blob); cudaFree(d_ptrs); cudaFree(d_toks); cudaFree(d_ones);
     cudaFree(d_hlat); cudaFree(d_mid); cudaFree(d_y);
-    return id_mismatch == 0 && ew.rel_l2 < 1e-5 && ey.rel_l2 < 5e-3;
+    return id_mismatch == 0 && ew.rel_l2 < 1e-5 && ey.rel_l2 < 5e-3 && eyg.rel_l2 < 5e-3;
 }
 
 bool test_mxfp8_linear() {
@@ -471,15 +498,24 @@ bool test_mxfp8_linear() {
     auto* d_x = reinterpret_cast<__nv_bfloat16*>(to_dev(x));
     auto* d_w = to_dev(w_packed);
     uint8_t *d_qx = nullptr, *d_ex = nullptr;
-    __nv_bfloat16 *d_y = nullptr, *d_wbf16 = nullptr, *d_y_gemm = nullptr;
+    __nv_bfloat16 *d_y = nullptr, *d_wbf16 = nullptr, *d_y_gemm = nullptr, *d_y_mma = nullptr;
+    float* d_sk = nullptr;
+    int32_t* d_tk = nullptr;
     cudaMalloc(&d_qx, M * K);
     cudaMalloc(&d_ex, M * (K / 32));
     cudaMalloc(&d_y, M * N * 2);
     cudaMalloc(&d_wbf16, N * K * 2);
     cudaMalloc(&d_y_gemm, M * N * 2);
+    cudaMalloc(&d_y_mma, M * N * 2);
+    cudaMalloc(&d_sk, 8 * M * N * sizeof(float));
+    cudaMalloc(&d_tk, 4096 * sizeof(int32_t));
+    cudaMemset(d_tk, 0, 4096 * sizeof(int32_t));
 
     launch_quant_act_mxfp8_1x32(d_x, d_qx, d_ex, M, K, nullptr);
     launch_mxfp8_linear_gemv(d_qx, d_ex, d_w, d_y, M, N, K, nullptr);
+    launch_mxfp8_linear_mma_bf16(
+        d_x, d_w, d_y_mma, M, N, K, 0.0f,
+        reinterpret_cast<uint32_t*>(d_qx), reinterpret_cast<uint32_t*>(d_ex), d_sk, d_tk, nullptr);
     launch_mxfp8_dequant_to_bf16(d_w, d_wbf16, N, K, nullptr);
 
     cublasHandle_t cb;
@@ -498,13 +534,14 @@ bool test_mxfp8_linear() {
     for (size_t i = 0; i < ref_qx.size(); ++i) if (got_qx[i] != ref_qx[i]) ++qx_diff;
 
     auto ey = compare_f32(bf16_vec_to_f32(from_dev(reinterpret_cast<uint16_t*>(d_y), M * N)), ref_y);
+    auto em = compare_f32(bf16_vec_to_f32(from_dev(reinterpret_cast<uint16_t*>(d_y_mma), M * N)), ref_y);
     auto eg = compare_f32(bf16_vec_to_f32(from_dev(reinterpret_cast<uint16_t*>(d_y_gemm), M * N)), ref_y);
-    std::printf("[mxfp8_linear] ex_diff=%d/%zu qx_diff=%d/%zu | gemv rel=%.2e max=%.2e | dequant+cublas rel=%.2e\n",
-                ex_diff, ref_ex.size(), qx_diff, ref_qx.size(), ey.rel_l2, ey.max_abs, eg.rel_l2);
+    std::printf("[mxfp8_linear] ex_diff=%d/%zu qx_diff=%d/%zu | gemv rel=%.2e | mma_sk rel=%.2e max=%.2e | dequant+cublas rel=%.2e\n",
+                ex_diff, ref_ex.size(), qx_diff, ref_qx.size(), ey.rel_l2, em.rel_l2, em.max_abs, eg.rel_l2);
 
     cudaFree(d_x); cudaFree(d_w); cudaFree(d_qx); cudaFree(d_ex);
-    cudaFree(d_y); cudaFree(d_wbf16); cudaFree(d_y_gemm);
-    return ex_diff == 0 && ey.rel_l2 < 5e-3 && eg.rel_l2 < 5e-2;
+    cudaFree(d_y); cudaFree(d_wbf16); cudaFree(d_y_gemm); cudaFree(d_y_mma); cudaFree(d_sk); cudaFree(d_tk);
+    return ex_diff == 0 && ey.rel_l2 < 5e-3 && em.rel_l2 < 5e-3 && eg.rel_l2 < 5e-2;
 }
 
 }  // namespace

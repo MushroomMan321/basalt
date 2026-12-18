@@ -1,6 +1,15 @@
 # src/models/nemochonk/nemochonk.cmake - NemoChonk-Nano-95B library, sm_120a/sm_121a kernels, and CPU tests.
 # Included from CMakeLists.txt under `if(BASALT_MODEL_NEMOCHONK)`.
 
+add_library(nemochonk_kernels_a STATIC
+    src/models/nemochonk/kernels/mxfp8_mma.cu
+)
+set_target_properties(nemochonk_kernels_a PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
+target_include_directories(nemochonk_kernels_a
+    PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+target_link_libraries(nemochonk_kernels_a PUBLIC ${_gpu_runtime_target})
+
 add_library(nemochonk_kernels STATIC
     src/models/nemochonk/kernels/wide_residual.cu
     src/models/nemochonk/kernels/gdp_rank3.cu
@@ -12,7 +21,7 @@ add_library(nemochonk_kernels STATIC
 target_include_directories(nemochonk_kernels
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
 )
-target_link_libraries(nemochonk_kernels PUBLIC ${_gpu_runtime_target})
+target_link_libraries(nemochonk_kernels PUBLIC nemochonk_kernels_a ${_gpu_runtime_target})
 
 add_library(model_nemochonk STATIC
     src/models/nemochonk/adapter.cpp

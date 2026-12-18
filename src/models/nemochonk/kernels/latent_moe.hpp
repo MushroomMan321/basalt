@@ -99,4 +99,72 @@ void launch_latent_rmsnorm(
     float eps,
     cudaStream_t stream);
 
+/// Grouped MoE tile sizes along the token/pair axis:
+///  - Decode/verify (`T <= 16`): TILE_M = 16 (`regs=47`, 83.3% occupancy)
+///  - Prefill (`T > 16`): TILE_M = 32 (halves expert weight passes at 1024-token chunks)
+inline constexpr int kMoeDecodeTileM = 16;
+inline constexpr int kMoePrefillTileM = 32;
+inline constexpr int kMoeGroupTileM = kMoeDecodeTileM;
+
+/// Upper bound on active `(expert, m_tile)` tiles for `num_tokens * top_k` pairs across `num_experts`.
+inline int moe_group_max_tiles(int num_tokens, int top_k, int num_experts, int tile_m = kMoeDecodeTileM) {
+    const int pairs = num_tokens * top_k;
+    const int bound = num_experts + pairs / tile_m;
+    return pairs < bound ? pairs : bound;
+}
+
+/// Zero-sync GPU expert grouper & tile planner (`T = 2..1024`, `num_experts <= 512`, CUDA-Graph safe).
+void launch_latent_moe_group_tiles(
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    int num_tokens,
+    int top_k,
+    int num_experts,
+    int tile_m,
+    int32_t* tile_eid,
+    int32_t* tile_start,
+    int32_t* tile_cnt,
+    int32_t* d_n_tiles,
+    int32_t* sorted_tok,
+    int32_t* sorted_pair,
+    float* sorted_w,
+    cudaStream_t stream);
+
+/// Grouped Blackwell Tensor Core (`mma.m16n8k16.f32.f16.f16.f32`) MXFP4 W1 + Clamped-ReLU^2.
+void launch_mxfp4_grouped_w1_mma(
+    const uint8_t* const* layer_expert_table,
+    const int32_t* tile_eid,
+    const int32_t* tile_start,
+    const int32_t* tile_cnt,
+    const int32_t* d_n_tiles,
+    const int32_t* sorted_tok,
+    const int32_t* sorted_pair,
+    const __nv_bfloat16* h_lat,
+    __nv_bfloat16* mid_out,
+    int max_tiles,
+    int tile_m,
+    int n_lat,
+    int n_ff,
+    float clamp_scale,
+    cudaStream_t stream);
+
+/// Grouped Blackwell Tensor Core (`mma.m16n8k16.f32.f16.f16.f32`) MXFP4 W2 + weighted FP32 accum.
+void launch_mxfp4_grouped_w2_mma(
+    const uint8_t* const* layer_expert_table,
+    size_t w2_offset,
+    const int32_t* tile_eid,
+    const int32_t* tile_start,
+    const int32_t* tile_cnt,
+    const int32_t* d_n_tiles,
+    const int32_t* sorted_tok,
+    const int32_t* sorted_pair,
+    const float* sorted_w,
+    const __nv_bfloat16* mid_in,
+    float* y_lat_accum,
+    int max_tiles,
+    int tile_m,
+    int n_lat,
+    int n_ff,
+    cudaStream_t stream);
+
 }  // namespace basalt::models::nemochonk
