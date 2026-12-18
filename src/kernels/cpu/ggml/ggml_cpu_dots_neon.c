@@ -1676,6 +1676,37 @@ static void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, 
 
 }
 
+static void ggml_vec_dot_mxfp4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+    assert(n % QK_MXFP4 == 0);
+    static_assert(QK_MXFP4 == QK8_0, "QK_MXFP4 and QK8_0 must be the same");
+
+    const block_mxfp4 * GGML_RESTRICT x = vx;
+    const block_q8_0  * GGML_RESTRICT y = vy;
+    const int nb = n / QK_MXFP4;
+
+    const int8x16_t values = vld1q_s8(kvalues_mxfp4);
+    const uint8x16_t m4b = vdupq_n_u8(0x0f);
+    const int32x4_t mzero = vdupq_n_s32(0);
+
+    float sumf = 0.0f;
+    for (int ib = 0; ib < nb; ++ib) {
+        const uint8x16_t q4 = vld1q_u8(x[ib].qs);
+        const int8x16_t q4_lo = ggml_vqtbl1q_s8(values, vandq_u8(q4, m4b));
+        const int8x16_t q4_hi = ggml_vqtbl1q_s8(values, vshrq_n_u8(q4, 4));
+        const int8x16_t q8_lo = vld1q_s8(y[ib].qs);
+        const int8x16_t q8_hi = vld1q_s8(y[ib].qs + 16);
+        const int32x4_t p = ggml_vdotq_s32(ggml_vdotq_s32(mzero, q4_lo, q8_lo), q4_hi, q8_hi);
+        const float d = GGML_CPU_FP16_TO_FP32(y[ib].d) * GGML_E8M0_TO_FP32_HALF(x[ib].e);
+        sumf += d * (float) vaddvq_s32(p);
+    }
+    *s = sumf;
+}
+
 #include "ggml_mxfp8_neon.inc"
 
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
@@ -1699,6 +1730,7 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_IQ4_XS]  = {NULL, ggml_vec_dot_iq4_xs_q8_K, GGML_TYPE_Q8_K, 1},
     [GGML_TYPE_IQ1_S]   = {NULL, ggml_vec_dot_iq1_s_q8_K, GGML_TYPE_Q8_K, 1},
     [GGML_TYPE_IQ1_M]   = {NULL, ggml_vec_dot_iq1_m_q8_K, GGML_TYPE_Q8_K, 1},
+    [GGML_TYPE_MXFP4]   = {NULL, ggml_vec_dot_mxfp4_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_NVFP4]   = {NULL, ggml_vec_dot_nvfp4_q8_0, GGML_TYPE_Q8_0, 1},
     [GGML_TYPE_MXFP8]   = {NULL, ggml_vec_dot_mxfp8_q8_0, GGML_TYPE_Q8_0, 1},
 };

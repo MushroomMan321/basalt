@@ -78,6 +78,8 @@ int main(int argc, char** argv) {
     bool pack_gdp_mxfp8 = true;
     int diag_vram = -1;
     int vram_reserve_mib = 2048;
+    std::string pack_path = kPackPath;
+    std::string tier_b_dir = kTierBDir;
     std::string save_logits_path;
     std::string ref_logits_path;
 
@@ -86,6 +88,10 @@ int main(int argc, char** argv) {
         if (a == "--offload-32g") {
             offload_32g = true;
             vram_reserve_mib = 65536;  // Leave ~30 GiB usable VRAM on 96 GiB RTX PRO 6000
+        } else if (a == "--pack" && i + 1 < argc) {
+            pack_path = argv[++i];
+        } else if (a == "--golden" && i + 1 < argc) {
+            tier_b_dir = argv[++i];
         } else if (a == "--diag-vram" && i + 1 < argc) {
             diag_vram = std::atoi(argv[++i]);
         } else if (a == "--vram-reserve-mib" && i + 1 < argc) {
@@ -120,7 +126,7 @@ int main(int argc, char** argv) {
     ad->finish_flags(*opts_base);
 
     model::LoadRequest req;
-    req.paths = {kPackPath};
+    req.paths = {pack_path};
     req.max_context = 4096;
     req.sessions = 1;
     req.spec = 4;
@@ -176,8 +182,8 @@ int main(int argc, char** argv) {
     if (!save_logits_path.empty()) save_bin(save_logits_path, logits);
 
     // Compare against Tier B golden top-64 logits
-    auto ref_ids = load_bin<int32_t>(kTierBDir + "/last_top64_ids.bin");
-    auto ref_top64 = load_bin<float>(kTierBDir + "/last_top64_logits.bin");
+    auto ref_ids = load_bin<int32_t>(tier_b_dir + "/last_top64_ids.bin");
+    auto ref_top64 = load_bin<float>(tier_b_dir + "/last_top64_logits.bin");
     std::vector<float> got_top64(ref_ids.size());
     double max_abs_top64 = 0.0;
     for (size_t i = 0; i < ref_ids.size(); ++i) {

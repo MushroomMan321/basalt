@@ -72,11 +72,14 @@ std::vector<uint8_t> repack_ocp_to_block_mxfp4(const std::vector<uint8_t>& codes
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     using namespace basalt::kernels::cpu;
     using namespace basalt::models::nemochonk;
 
-    const std::string dir = "/home/lasse/Work/runs/nemochonk-95b-20261217/golden/tier_a/latent_shortcut_moe";
+    std::string dir = "/home/lasse/Work/runs/nemochonk-95b-20261217/golden/tier_a/latent_shortcut_moe";
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--golden") == 0) dir = argv[++i];
+    }
     constexpr int T = 4;
     constexpr int D_LAT = 768;
     constexpr int D_FF = 4096;
