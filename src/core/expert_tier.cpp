@@ -254,7 +254,8 @@ bool ExpertTier::open(const Reserve& reserve, float* h_rows, core::LoadPlan& rea
             continue;
         }
         kernels::cpu::NativeFmt f;
-        if (!kernels::cpu::native_fmt(el.gu_type, el.d_type, s_.n_embd, s_.n_ff, f, err, el.clamp))
+        if (!kernels::cpu::native_fmt(el.gu_type, el.d_type, s_.n_embd, s_.n_ff, f, err, el.clamp, -1,
+                                      el.non_gated, el.clamped_relu2_limit))
             return false;
         f.gate_softcap = el.gate_softcap;
         f.up_softcap = el.up_softcap;

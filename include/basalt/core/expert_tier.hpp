@@ -52,6 +52,8 @@ struct ExpertTierSpec {
         float gate_softcap = 0;   ///< > 0: SiTU-GLU softcap on gate (cg * tanh(g/cg) * sigmoid(g))
         float up_softcap = 0;     ///< > 0: SiTU-GLU softcap on up (cu * tanh(u/cu))
         bool gelu = false;        ///< the GELU gate (tanh form) in place of the SwiGLU
+        bool non_gated = false;   ///< true: 2-matrix [w1 | w2] blob with no up matrix
+        float clamped_relu2_limit = 0.f;  ///< > 0: non-gated Clamped-ReLU^2 activation limit
     };
     std::string area;   ///< log area, "basalt <model>"
     std::string name;   ///< the model's name in refusals

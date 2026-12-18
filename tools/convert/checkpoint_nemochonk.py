@@ -22,6 +22,7 @@ Needs numpy only (no PyTorch dependency).
 """
 from __future__ import annotations
 
+import base64
 import json
 import multiprocessing
 import os
@@ -29,6 +30,8 @@ import pathlib
 import re
 import struct
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -42,7 +45,8 @@ import checkpoint as C  # noqa: E402
 import checkpoint_qwen35 as Q  # noqa: E402
 import model_sections as S  # noqa: E402
 from gguf_writer import DEFAULT_ALIGNMENT, GGUF_MAGIC, GGUFWriter  # noqa: E402
-from model_file import TENSOR_ALIGN, Stream  # noqa: E402
+from model_file import SECTION_ALIGN, TENSOR_ALIGN, ModelFile, Stream  # noqa: E402
+from tokenizer import BYTE_TO_UNICODE  # noqa: E402
 
 ARCH = "nemochonk"
 F32 = 0
@@ -424,6 +428,146 @@ def _build_expert_entries(ck: NemoChonkCheckpoint, layer_prefix: str, n_expert: 
     return out
 
 
+def _build_basalt_tokenizer_sections(tekken_data: dict) -> dict[str, bytes]:
+    """Derive Basalt's C++ BPE sections (vocab.json, merges.txt, token_type.json, tokenizer.json) from tekken.json v15."""
+    cfg = tekken_data.get("config") or {}
+    num_special = int(cfg.get("default_num_special_tokens", 1000))
+    vocab_size = int(cfg.get("default_vocab_size", num_special + len(tekken_data.get("vocab") or [])))
+
+    vocab_map: dict[str, int] = {}
+    token_types: list[int] = [1] * vocab_size
+
+    # Special tokens [0 .. num_special-1]
+    special_ids: dict[str, int] = {}
+    for st in tekken_data.get("special_tokens") or []:
+        rank = int(st["rank"])
+        tok = str(st["token_str"])
+        is_ctrl = bool(st.get("is_control", True))
+        if 0 <= rank < vocab_size:
+            vocab_map[tok] = rank
+            token_types[rank] = 3 if is_ctrl else 4
+            if tok in ("<s>", "</s>", "<pad>", "<unk>"):
+                special_ids[tok] = rank
+
+    # BPE tokens [num_special .. vocab_size-1] encoded in GPT-2 byte alphabet
+    b2u = BYTE_TO_UNICODE
+    raw_entries = tekken_data.get("vocab") or []
+    bytes_to_rank: dict[bytes, int] = {}
+    rank_to_spelled: dict[int, str] = {}
+    ordered_raw: list[tuple[int, bytes]] = []
+    for entry in raw_entries:
+        rank = int(entry["rank"])
+        raw = base64.b64decode(entry["token_bytes"])
+        bytes_to_rank[raw] = rank
+        spelled = "".join(b2u[b] for b in raw)
+        rank_to_spelled[rank] = spelled
+        tid = num_special + rank
+        if tid < vocab_size and spelled not in vocab_map:
+            vocab_map[spelled] = tid
+            token_types[tid] = 1
+        ordered_raw.append((rank, raw))
+
+    # Derive exact tiktoken/tekken BPE merge list in ascending rank order
+    merges: list[str] = []
+    for rank, raw in ordered_raw:
+        if len(raw) < 2:
+            continue
+        # Reconstruct the split (left, right) with minimal max-rank among valid sub-tokens < rank
+        best_pair: tuple[int, int] | None = None
+        best_key: tuple[int, int] | None = None
+        for split in range(1, len(raw)):
+            rl = bytes_to_rank.get(raw[:split])
+            rr = bytes_to_rank.get(raw[split:])
+            if rl is not None and rr is not None and rl < rank and rr < rank:
+                key = (max(rl, rr), min(rl, rr))
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_pair = (rl, rr)
+        if best_pair is not None:
+            merges.append(f"{rank_to_spelled[best_pair[0]]} {rank_to_spelled[best_pair[1]]}")
+
+    tok_json = {
+        "model": "gpt2",
+        "pre": "tekken_v15",
+        "vocab_size": vocab_size,
+        "n_merges": len(merges),
+        "special_ids": special_ids,
+        "add_bos_token": False,
+        "pre_pattern": cfg.get("pattern", ""),
+    }
+    return {
+        "tokenizer/vocab.json": json.dumps(vocab_map, ensure_ascii=False).encode("utf-8"),
+        "tokenizer/merges.txt": ("\n".join(merges) + ("\n" if merges else "")).encode("utf-8"),
+        "tokenizer/token_type.json": json.dumps(token_types).encode("utf-8"),
+        "tokenizer/tokenizer.json": (json.dumps(tok_json, ensure_ascii=False, indent=1) + "\n").encode("utf-8"),
+    }
+
+
+def verify_nemochonk_pack(pack_path: pathlib.Path | str, workers: int = 8) -> dict:
+    """Verify a NemoChonk `.basalt` pack: section SHA-256 checksums, 2 MiB alignment, meta.gguf_kv/tensors
+    bounds & 32B alignment, experts.layout v8 totals, and optional vision/pixtral.index bounds.
+    """
+    t0 = time.time()
+    mf = ModelFile(str(pack_path))
+    names = mf.names()
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        checksums = dict(zip(names, ex.map(mf.verify, names)))
+    problems: list[str] = []
+    for sname in names:
+        off, sz = mf.section(sname)
+        if off % SECTION_ALIGN != 0:
+            problems.append(f"section {sname}: offset {off} not {SECTION_ALIGN}-byte aligned")
+        if not checksums[sname]:
+            problems.append(f"section {sname}: SHA-256 mismatch")
+
+    meta = json.loads(mf.read("meta"))
+    if meta.get("arch") != ARCH:
+        problems.append(f"meta.arch={meta.get('arch')!r}, expected {ARCH!r}")
+    if not isinstance(meta.get("gguf_kv"), dict) or not isinstance(meta.get("tensors"), dict):
+        problems.append("meta missing gguf_kv or tensors directory required by ModelFile::register_gguf_view")
+    else:
+        _, gguf_sz = mf.section("gguf")
+        for tname, info in meta["tensors"].items():
+            toff = int(info["offset"])
+            tbytes = int(info["bytes"])
+            if toff % DEFAULT_ALIGNMENT != 0:
+                problems.append(f"tensor {tname}: offset {toff} not {DEFAULT_ALIGNMENT}-byte aligned")
+            if toff + tbytes > gguf_sz:
+                problems.append(f"tensor {tname}: [{toff}, {toff + tbytes}) exceeds gguf section ({gguf_sz})")
+
+    if "experts" in names and "experts.layout" in names:
+        _, exp_sz = mf.section("experts")
+        layout_txt = mf.read("experts.layout").decode("utf-8")
+        m_tot = re.search(r"total (\d+)", layout_txt.splitlines()[0])
+        if not m_tot or int(m_tot.group(1)) != exp_sz:
+            problems.append(f"experts section size {exp_sz} != experts.layout total")
+
+    if "mtp/experts" in names and "mtp/experts.layout" in names:
+        _, mexp_sz = mf.section("mtp/experts")
+        mlayout_txt = mf.read("mtp/experts.layout").decode("utf-8")
+        m_tot = re.search(r"total (\d+)", mlayout_txt.splitlines()[0])
+        if not m_tot or int(m_tot.group(1)) != mexp_sz:
+            problems.append(f"mtp/experts section size {mexp_sz} != mtp/experts.layout total")
+
+    if "vision/pixtral" in names and "vision/pixtral.index" in names:
+        _, vis_sz = mf.section("vision/pixtral")
+        vidx = json.loads(mf.read("vision/pixtral.index"))
+        v_end = max((int(e["offset"]) + int(e["bytes"]) for e in vidx), default=0)
+        if v_end != vis_sz:
+            problems.append(f"vision/pixtral size {vis_sz} != index extent {v_end}")
+
+    result = {
+        "ok": len(problems) == 0,
+        "pack": str(pack_path),
+        "sections": len(names),
+        "tensors": len(meta.get("tensors") or {}),
+        "size_bytes": pathlib.Path(pack_path).stat().st_size,
+        "elapsed_sec": round(time.time() - t0, 2),
+        "problems": problems,
+    }
+    return result
+
+
 def build_pack(
     ck_dir: pathlib.Path | str,
     out_path: pathlib.Path | str,
@@ -498,6 +642,7 @@ def build_pack(
     for k, (tname, val) in gw.metadata.items():
         hdr += gw._kv_bytes(k, tname, val)
     rel_off = 0
+    rel_offsets: list[int] = []
     for gguf_name, _, form, ne in specs:
         nb = gguf_name.encode("utf-8")
         hdr += struct.pack("<Q", len(nb)) + nb
@@ -505,15 +650,30 @@ def build_pack(
         hdr += struct.pack(f"<{len(ne)}Q", *ne)
         hdr += struct.pack("<I", TYPE_ID[form])
         hdr += struct.pack("<Q", rel_off)
+        rel_offsets.append(rel_off)
         sz = _expected_bytes(form, ne)
         rel_off += (sz + DEFAULT_ALIGNMENT - 1) // DEFAULT_ALIGNMENT * DEFAULT_ALIGNMENT
     hdr_pad = (-len(hdr)) % DEFAULT_ALIGNMENT
     hdr += b"\x00" * hdr_pad
     gguf_hdr = bytes(hdr)
+    gguf_data_base = len(gguf_hdr)
+
+    gguf_kv_meta = {k: val for k, (_, val) in gw.metadata.items()}
+    tensors_meta = {
+        gguf_name: {
+            "type_id": TYPE_ID[form],
+            "shape": ne,
+            "offset": gguf_data_base + r_off,
+            "bytes": _expected_bytes(form, ne),
+        }
+        for (gguf_name, _, form, ne), r_off in zip(specs, rel_offsets)
+    }
 
     partial, w = S.stage_pack(out)
     ok = False
     try:
+        t_start = time.time()
+        print(f"nemochonk: packing {len(specs)} non-routed tensors ({'MXFP8' if pack_mxfp8 else 'BF16'}) ...", flush=True)
         # 1. GGUF section (header + aligned tensor payloads)
         def gguf_chunks():
             yield gguf_hdr
@@ -528,6 +688,7 @@ def build_pack(
                     yield b"\x00" * pad
 
         w.add_chunks("gguf", gguf_chunks())
+        print(f"nemochonk: gguf section done in {time.time() - t_start:.1f}s", flush=True)
 
         # 2. Routed trunk experts (`experts` + `experts.layout` v8 non-gated)
         def expert_jobs(prefixes: list[str]):
@@ -537,6 +698,8 @@ def build_pack(
                     yield entries[s : s + EXPERTS_PER_JOB]
 
         if moe_blocks:
+            t_exp = time.time()
+            print(f"nemochonk: repacking {len(moe_blocks)} x {n_expert} trunk MXFP4 experts ({workers} workers) ...", flush=True)
             trunk_prefixes = [f"layers.{blk.mixer_slot}" for blk in moe_blocks]
             if workers <= 1:
                 def trunk_chunks():
@@ -554,6 +717,7 @@ def build_pack(
                                 raise S.ConvertError(res)
                             yield res
                     w.add_chunks("experts", trunk_chunks_mp())
+            print(f"nemochonk: trunk experts done in {time.time() - t_exp:.1f}s", flush=True)
 
             total_trunk_exp = len(moe_blocks) * layer_bytes
             layout_lines = [
@@ -565,7 +729,9 @@ def build_pack(
             w.add_bytes("experts.layout", ("\n".join(layout_lines) + "\n").encode("utf-8"))
 
         # 3. MTP routed experts (`mtp/experts` + `mtp/experts.layout`)
-        if has_mtp and f"mtp_layers.0.experts.0.w1.weight" in ck.t:
+        if has_mtp and "mtp_layers.0.experts.0.w1.weight" in ck.t:
+            t_m = time.time()
+            print(f"nemochonk: repacking 1 x {n_expert} MTP MXFP4 experts ...", flush=True)
             if workers <= 1:
                 def mtp_chunks():
                     for j in expert_jobs(["mtp_layers.0"]):
@@ -582,6 +748,7 @@ def build_pack(
                                 raise S.ConvertError(res)
                             yield res
                     w.add_chunks("mtp/experts", mtp_chunks_mp())
+            print(f"nemochonk: MTP experts done in {time.time() - t_m:.1f}s", flush=True)
             mtp_layout = (
                 f"# experts v8: layer gu_type d_type offset blob_bytes up_type "
                 f"(n_expert {n_expert}, total {layer_bytes}, non_gated 1, clamped_relu2 {p['squared_relu_tanh_clamp_scale']})\n"
@@ -605,12 +772,18 @@ def build_pack(
             w.add_chunks("vision/pixtral", vis_chunks())
             w.add_bytes("vision/pixtral.index", (json.dumps(vis_index, indent=2) + "\n").encode("utf-8"))
 
-        # 5. Tokenizer (`tokenizer/tekken.json`)
+        # 5. Tokenizer (`tokenizer/tekken.json` + Basalt C++ BPE sections)
         tekken_path = ck.dir / "tekken.json"
         if tekken_path.is_file():
-            w.add_bytes("tokenizer/tekken.json", tekken_path.read_bytes())
+            raw_tekken = tekken_path.read_bytes()
+            w.add_bytes("tokenizer/tekken.json", raw_tekken)
+            t_tok = time.time()
+            tok_secs = _build_basalt_tokenizer_sections(json.loads(raw_tekken.decode("utf-8")))
+            for sec_name, sec_bytes in tok_secs.items():
+                w.add_bytes(sec_name, sec_bytes)
+            print(f"nemochonk: tokenizer sections done in {time.time() - t_tok:.1f}s", flush=True)
 
-        # 6. Metadata (`meta`)
+        # 6. Metadata (`meta`, including `gguf_kv` and `tensors` for ModelFile::register_gguf_view)
         meta = {
             "arch": ARCH,
             "name": name or "NemoChonk-Nano-95B-A7B-Preview",
@@ -618,6 +791,8 @@ def build_pack(
             "has_mtp": has_mtp,
             "has_vision": bool(vision_keys),
             "vision_tensors": len(vision_keys),
+            "gguf_kv": gguf_kv_meta,
+            "tensors": tensors_meta,
             "geometry": {
                 "block_count": n_blocks,
                 "embedding_length": int(p["dim"]),
@@ -700,14 +875,21 @@ if __name__ == "__main__":
     import argparse
 
     ap = argparse.ArgumentParser(description="Convert Mistral NemoChonk checkpoint to .basalt pack.")
-    ap.add_argument("--checkpoint", required=True)
-    ap.add_argument("--out", required=True)
+    ap.add_argument("--checkpoint", default=None)
+    ap.add_argument("--out", default=None)
+    ap.add_argument("--verify", default=None, help="Verify an existing nemochonk .basalt pack (SHA-256 + bounds)")
     ap.add_argument("--no-pack-mxfp8", action="store_true")
     ap.add_argument("--no-vision", action="store_true")
-    ap.add_argument("--workers", type=int, default=8)
+    ap.add_argument("--workers", type=int, default=16)
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--name", default=None)
     ns = ap.parse_args()
+    if ns.verify:
+        res = verify_nemochonk_pack(ns.verify, workers=ns.workers)
+        print(json.dumps(res, indent=2))
+        raise SystemExit(0 if res["ok"] else 1)
+    if not ns.checkpoint or not ns.out:
+        ap.error("--checkpoint and --out are required unless --verify is given")
     build_pack(
         ns.checkpoint,
         ns.out,
@@ -717,3 +899,7 @@ if __name__ == "__main__":
         force=ns.force,
         name=ns.name,
     )
+    res = verify_nemochonk_pack(ns.out, workers=ns.workers)
+    print("verify:", json.dumps(res, indent=2), flush=True)
+    if not res["ok"]:
+        raise SystemExit(1)
