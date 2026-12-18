@@ -65,6 +65,111 @@ __global__ void __launch_bounds__(128) q80_screen_score_kernel(const uint4* __re
     px::score_tile<N_IN, false>(sh, (int) blockIdx.x, wq, sc, x, n_rows, nullptr, cand, part);
 }
 
+// Batched 2-bit screen scoring: reads the 2-bit screen weights ONCE across B (2..4) activations!
+template <int N_IN, int B>
+__global__ void __launch_bounds__(128) q80_screen_score_batch_kernel(const uint4* __restrict__ wq,
+                                                                     const uint32_t* __restrict__ sc,
+                                                                     const px::X81* __restrict__ x_batch,
+                                                                     int n_rows, int n_tiles,
+                                                                     size_t slot_stride_f2,
+                                                                     float2* __restrict__ scratch_f2) {
+    constexpr int NB = N_IN / 32;
+    constexpr int kNw4 = N_IN / 64;
+    constexpr int NW = kNw4 / 4;
+    __shared__ int xi[B][N_IN / 4];
+    __shared__ float xs[B][NB], xdd[B][NB];
+    __shared__ float red[4][32];
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int tile = (int) blockIdx.x;
+    const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
+    uint4 w[NW];
+    uint32_t s[NW];
+#pragma unroll
+    for (int j = 0; j < NW; ++j) {
+        w[j] = __ldcs(wq + base + (size_t) j * 32);
+        s[j] = __ldcs(sc + base + (size_t) j * 32);
+    }
+    pdl_wait();
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        const px::X81* xb = x_batch + (size_t) b * NB;
+        for (int i = tid; i < N_IN / 4; i += 128) xi[b][i] = reinterpret_cast<const int*>(xb[i / 8].qs)[i % 8];
+        if (tid < NB) {
+            const int* q = reinterpret_cast<const int*>(xb[tid].qs);
+            int sum = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) sum = DP4A(0x01010101, q[i], sum);
+            const float d8 = __low2float(xb[tid].ds);
+            xdd[b][tid] = d8;
+            xs[b][tid] = d8 * (float) sum;
+        }
+    }
+    __syncthreads();
+
+    float acc[B];
+#pragma unroll
+    for (int b = 0; b < B; ++b) acc[b] = 0.0f;
+
+#pragma unroll
+    for (int j = 0; j < NW; ++j) {
+        const int w4 = warp * NW + j;
+        const uint32_t ww[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int g = 2 * w4 + h;
+            const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (s[j] >> 16) : (s[j] & 0xffff))));
+#pragma unroll
+            for (int b = 0; b < B; ++b) {
+                int P = 0;
+#pragma unroll
+                for (int c = 0; c < 2; ++c) {
+                    const uint32_t v = ww[2 * h + c];
+                    const int4 x0 = *reinterpret_cast<const int4*>(&xi[b][g * 8 + c * 4]);
+                    P = DP4A((int) (v & 0x03030303u), x0.x, P);
+                    P = DP4A((int) ((v >> 2) & 0x03030303u), x0.y, P);
+                    P = DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
+                    P = DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
+                }
+                acc[b] += sg * (xdd[b][g] * (float) P - 1.5f * xs[b][g]);
+            }
+        }
+    }
+
+    const int row = tile * 32 + lane;
+#pragma unroll
+    for (int b = 0; b < B; ++b) {
+        red[warp][lane] = acc[b];
+        __syncthreads();
+        if (warp == 0) {
+            float v = red[0][lane] + red[1][lane] + red[2][lane] + red[3][lane];
+            if (row >= n_rows) v = __int_as_float(0xff800000);
+            float m = v;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            float e = v > __int_as_float(0xff800000) ? __expf(v - m) : 0.0f;
+#pragma unroll
+            for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+            float2* cand = scratch_f2 + (size_t) b * slot_stride_f2;
+            float2* part = cand + (size_t) n_tiles * px::kPer;
+            if (lane == 0) part[tile] = make_float2(m, e);
+            for (int k = 0; k < px::kPer; ++k) {
+                float bv = v;
+                int bi = lane;
+#pragma unroll
+                for (int o = 16; o; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                if (lane == 0) cand[tile * px::kPer + k] = make_float2(bv, __int_as_float(tile * 32 + bi));
+                if (lane == bi) v = __int_as_float(0xff800000);
+            }
+        }
+        if (b + 1 < B) __syncthreads();
+    }
+}
+
 // ---- one row by one warp, in native_mmvq's order
 //
 // native_mmvq's one-column Q8_0 kernel for rows of 32 blocks or more runs a row on four warps: thread t takes blocks
@@ -124,7 +229,10 @@ template <int N_IN>
 __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __restrict__ head,
                                                                const Q81B* __restrict__ x, int n_tiles,
                                                                const float2* __restrict__ cand,
-                                                               int32_t* __restrict__ out_id, float* __restrict__ out_logit) {
+                                                               const float2* __restrict__ part,
+                                                               int32_t* __restrict__ out_id,
+                                                               float* __restrict__ out_logit,
+                                                               float* __restrict__ out_prob) {
     constexpr int NB = N_IN / 32;
     static_assert(NB >= 32, "the one-column layout of rows of 32 blocks or more");
     __shared__ __align__(16) int4 xe[NB * 4];
@@ -140,7 +248,10 @@ __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __res
     }
     const int n = px::collect<false, false>(f, n_tiles, nullptr, cand, out_id, nullptr);
     if (n == 0) {
-        if (out_logit && tid == 0) *out_logit = __int_as_float(0xff800000);
+        if (tid == 0) {
+            if (out_logit) *out_logit = __int_as_float(0xff800000);
+            if (out_prob) *out_prob = 1.0f;
+        }
         return;
     }
     Q80Row<NB> cur, nxt;
@@ -152,6 +263,84 @@ __global__ void __launch_bounds__(512) q80_screen_final_kernel(const Q80B* __res
         cur = nxt;
     }
     __syncthreads();
+    if (out_prob != nullptr) {
+        px::pick_block<false>(f, n, n_tiles, nullptr, part, out_id, out_prob);
+        if (out_logit && tid == 0) {
+            float best = __int_as_float(0xff800000);
+            const int32_t picked = *out_id;
+            for (int c = 0; c < n; ++c)
+                if (f.list[c] == picked) { best = f.ex[c]; break; }
+            *out_logit = best;
+        }
+        return;
+    }
+    if (warp != 0) return;
+    px::pick<false, false>(f, n, n_tiles, nullptr, nullptr, out_id, nullptr);
+    if (out_logit && lane == 0) {
+        float best = __int_as_float(0xff800000);
+        const int32_t picked = *out_id;
+        for (int c = 0; c < n; ++c)
+            if (f.list[c] == picked) { best = f.ex[c]; break; }
+        *out_logit = best;
+    }
+}
+
+template <int N_IN>
+__global__ void __launch_bounds__(512) q80_screen_final_batch_kernel(const Q80B* __restrict__ head,
+                                                                     const Q81B* __restrict__ x_batch, int n_tiles,
+                                                                     size_t slot_stride_f2,
+                                                                     const float2* __restrict__ scratch_f2,
+                                                                     int32_t* __restrict__ out_ids,
+                                                                     float* __restrict__ out_logits,
+                                                                     float* __restrict__ out_probs) {
+    constexpr int NB = N_IN / 32;
+    const int b = (int) blockIdx.x;
+    const Q81B* x = x_batch + (size_t) b * NB;
+    const float2* cand = scratch_f2 + (size_t) b * slot_stride_f2;
+    const float2* part = cand + (size_t) n_tiles * px::kPer;
+    int32_t* out_id = out_ids + b;
+    float* out_logit = out_logits ? (out_logits + b) : nullptr;
+    float* out_prob = out_probs ? (out_probs + b) : nullptr;
+
+    __shared__ __align__(16) int4 xe[NB * 4];
+    __shared__ px::Final f;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    pdl_wait();
+    if (tid == 0) f.cnt = 0;
+    for (int i = tid; i < NB * 4; i += blockDim.x) {
+        const Q81B* blk = x + i / 4;
+        const int* q8 = reinterpret_cast<const int*>(blk->qs) + 2 * (i % 4);
+        const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
+        xe[i] = make_int4(__ldg(q8), __ldg(q8 + 1), __float_as_int(__low2float(*reinterpret_cast<const half2*>(&dsb))), 0);
+    }
+    const int n = px::collect<false, false>(f, n_tiles, nullptr, cand, out_id, nullptr);
+    if (n == 0) {
+        if (tid == 0) {
+            if (out_logit) *out_logit = __int_as_float(0xff800000);
+            if (out_prob) *out_prob = 1.0f;
+        }
+        return;
+    }
+    Q80Row<NB> cur, nxt;
+    if (warp < n) q80_row_load<NB>(head + (size_t) f.list[warp] * NB, lane, cur);
+    for (int c = warp; c < n; c += 16) {
+        if (c + 16 < n) q80_row_load<NB>(head + (size_t) f.list[c + 16] * NB, lane, nxt);
+        const float y = q80_row_dot<NB>(cur, xe, lane);
+        if (lane == 0) f.ex[c] = y;
+        cur = nxt;
+    }
+    __syncthreads();
+    if (out_prob != nullptr) {
+        px::pick_block<false>(f, n, n_tiles, nullptr, part, out_id, out_prob);
+        if (out_logit && tid == 0) {
+            float best = __int_as_float(0xff800000);
+            const int32_t picked = *out_id;
+            for (int c = 0; c < n; ++c)
+                if (f.list[c] == picked) { best = f.ex[c]; break; }
+            *out_logit = best;
+        }
+        return;
+    }
     if (warp != 0) return;
     px::pick<false, false>(f, n, n_tiles, nullptr, nullptr, out_id, nullptr);
     if (out_logit && lane == 0) {
@@ -197,7 +386,7 @@ void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* scre
 }
 
 void q80_screen_top1(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows,
-                     void* scratch, int32_t* out_id, void* stream, float* out_logit) {
+                     void* scratch, int32_t* out_id, void* stream, float* out_logit, float* out_prob) {
     check_width(n_in, "q80_screen_top1");
     const cudaStream_t s = (cudaStream_t) stream;
     const int tiles = (int) px::tiles(n_rows);
@@ -207,8 +396,49 @@ void q80_screen_top1(const void* screen, const void* head_q8_0, const void* x_q8
                (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in), (const px::X81*) x_q8_1,
                (int) n_rows, cand, part);
     launch_pdl(q80_screen_final_kernel<3072>, dim3(1), dim3(512), 0, s, (const Q80B*) head_q8_0, (const Q81B*) x_q8_1,
-               tiles, (const float2*) cand, out_id, out_logit);
+               tiles, (const float2*) cand, (const float2*) part, out_id, out_logit, out_prob);
     check("q80_screen_top1");
+}
+
+void q80_screen_top1_batch(const void* screen, const void* head_q8_0, const void* x_q8_1_batch, int n_in,
+                           int64_t n_rows, int batch_n, void* scratch, int32_t* out_ids, void* stream,
+                           float* out_logits, float* out_probs) {
+    if (batch_n <= 0) return;
+    if (batch_n == 1) {
+        q80_screen_top1(screen, head_q8_0, x_q8_1_batch, n_in, n_rows, scratch, out_ids, stream, out_logits, out_probs);
+        return;
+    }
+    check_width(n_in, "q80_screen_top1_batch");
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int tiles = (int) px::tiles(n_rows);
+    const size_t slot_stride_f2 = px::scratch_bytes(n_rows) / sizeof(float2);
+    float2* scratch_f2 = (float2*) scratch;
+    const uint4* wq = (const uint4*) screen;
+    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in);
+    const px::X81* xb = (const px::X81*) x_q8_1_batch;
+
+    if (batch_n == 2) {
+        launch_pdl(q80_screen_score_batch_kernel<3072, 2>, dim3((unsigned) tiles), dim3(128), 0, s,
+                   wq, sc, xb, (int) n_rows, tiles, slot_stride_f2, scratch_f2);
+    } else if (batch_n == 3) {
+        launch_pdl(q80_screen_score_batch_kernel<3072, 3>, dim3((unsigned) tiles), dim3(128), 0, s,
+                   wq, sc, xb, (int) n_rows, tiles, slot_stride_f2, scratch_f2);
+    } else if (batch_n == 4) {
+        launch_pdl(q80_screen_score_batch_kernel<3072, 4>, dim3((unsigned) tiles), dim3(128), 0, s,
+                   wq, sc, xb, (int) n_rows, tiles, slot_stride_f2, scratch_f2);
+    } else {
+        const size_t row_bytes = (size_t) (n_in / 32) * sizeof(Q81B);
+        for (int i = 0; i < batch_n; ++i) {
+            q80_screen_top1(screen, head_q8_0, (const uint8_t*) x_q8_1_batch + (size_t) i * row_bytes, n_in, n_rows,
+                            scratch, out_ids + i, stream, out_logits ? (out_logits + i) : nullptr,
+                            out_probs ? (out_probs + i) : nullptr);
+        }
+        return;
+    }
+    launch_pdl(q80_screen_final_batch_kernel<3072>, dim3((unsigned) batch_n), dim3(512), 0, s,
+               (const Q80B*) head_q8_0, (const Q81B*) x_q8_1_batch, tiles, slot_stride_f2,
+               (const float2*) scratch_f2, out_ids, out_logits, out_probs);
+    check("q80_screen_top1_batch");
 }
 
 }  // namespace basalt::kernels
