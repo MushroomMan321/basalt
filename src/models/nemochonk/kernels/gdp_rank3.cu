@@ -596,6 +596,137 @@ __device__ void gdp_rank3_warp_step_hm_stage(
     *s_ptr = s;
 }
 
+// 2-row-ILP SMEM-tiled head-major Rank-3 Householder state update for prefill (T > 4, no snapshots).
+// Grid = (4, n_heads), Block = 256 (8 warps x 2 v_rows/warp = 16 v_rows/CTA -> 4 CTAs/head = 96 CTAs).
+// Stages TOK_TILE=8 tokens of q/k/gates/vz once in SMEM and interleaves 2 v_rows per warp to hide serial recurrence latency.
+template <int kTokTile>
+__device__ void gdp_rank3_warp_step_hm_ilp_stage(
+    int v_blk,
+    int head,
+    int tid,
+    const float* __restrict__ qk_norm_hm,
+    const __nv_bfloat16* __restrict__ vz_hm,
+    const float* __restrict__ gates_hm,
+    float* __restrict__ ssm_state,
+    float* __restrict__ gated_out_f32,
+    int num_tokens,
+    int n_heads) {
+    constexpr int kWarps = 8;
+    constexpr int kVPerWarp = 2;
+    constexpr int kVPerCta = kWarps * kVPerWarp;  // 16
+
+    __shared__ __align__(16) float4 s_qk[kTokTile][4][32];
+    __shared__ float4 s_g[kTokTile];
+    __shared__ __nv_bfloat16 s_vz[kTokTile][4][kVDim];
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    int vr[kVPerWarp];
+    float4* sp[kVPerWarp];
+    float4 s[kVPerWarp];
+#pragma unroll
+    for (int i = 0; i < kVPerWarp; ++i) {
+        vr[i] = v_blk * kVPerCta + i * kWarps + warp;
+        sp[i] = reinterpret_cast<float4*>(
+            ssm_state + (static_cast<size_t>(head) * kVDim + vr[i]) * kQkDim + lane * 4);
+        s[i] = *sp[i];
+    }
+
+    const size_t h_base = static_cast<size_t>(head) * num_tokens;
+    for (int t0 = 0; t0 < num_tokens; t0 += kTokTile) {
+        const int tn = min(kTokTile, num_tokens - t0);
+        const int total_f4 = tn * 128;
+        const float4* qk_src = reinterpret_cast<const float4*>(qk_norm_hm + (h_base + t0) * (4 * kQkDim));
+        float4* qk_dst = &s_qk[0][0][0];
+        for (int i = tid; i < total_f4; i += kWarps * 32) {
+            qk_dst[i] = __ldg(qk_src + i);
+        }
+        if (tid < tn) {
+            s_g[tid] = __ldg(reinterpret_cast<const float4*>(gates_hm + (h_base + t0 + tid) * 4));
+        }
+        const int total_u2 = tn * 64;
+        const uint2* vz_src = reinterpret_cast<const uint2*>(vz_hm + (h_base + t0) * (4 * kVDim));
+        uint2* vz_dst = reinterpret_cast<uint2*>(&s_vz[0][0][0]);
+        for (int i = tid; i < total_u2; i += kWarps * 32) {
+            vz_dst[i] = __ldg(vz_src + i);
+        }
+        __syncthreads();
+
+        for (int dt = 0; dt < tn; ++dt) {
+            const float4 g = s_g[dt];
+            const float4 qv = s_qk[dt][0][lane];
+            const float4 k0 = s_qk[dt][1][lane];
+            const float4 k1 = s_qk[dt][2][lane];
+            const float4 k2 = s_qk[dt][3][lane];
+#pragma unroll
+            for (int i = 0; i < kVPerWarp; ++i) {
+                s[i].x *= g.x;
+                s[i].y *= g.x;
+                s[i].z *= g.x;
+                s[i].w *= g.x;
+            }
+            {
+                float dot[kVPerWarp];
+#pragma unroll
+                for (int i = 0; i < kVPerWarp; ++i) dot[i] = dot4_f4(s[i], k0);
+#pragma unroll
+                for (int i = 0; i < kVPerWarp; ++i) {
+                    const float d = g.y * (__bfloat162float(s_vz[dt][0][vr[i]]) - warp_reduce_sum(dot[i]));
+                    s[i].x = fmaf(d, k0.x, s[i].x);
+                    s[i].y = fmaf(d, k0.y, s[i].y);
+                    s[i].z = fmaf(d, k0.z, s[i].z);
+                    s[i].w = fmaf(d, k0.w, s[i].w);
+                }
+            }
+            {
+                float dot[kVPerWarp];
+#pragma unroll
+                for (int i = 0; i < kVPerWarp; ++i) dot[i] = dot4_f4(s[i], k1);
+#pragma unroll
+                for (int i = 0; i < kVPerWarp; ++i) {
+                    const float d = g.z * (__bfloat162float(s_vz[dt][1][vr[i]]) - warp_reduce_sum(dot[i]));
+                    s[i].x = fmaf(d, k1.x, s[i].x);
+                    s[i].y = fmaf(d, k1.y, s[i].y);
+                    s[i].z = fmaf(d, k1.z, s[i].z);
+                    s[i].w = fmaf(d, k1.w, s[i].w);
+                }
+            }
+            {
+                float dot[kVPerWarp];
+#pragma unroll
+                for (int i = 0; i < kVPerWarp; ++i) dot[i] = dot4_f4(s[i], k2);
+#pragma unroll
+                for (int i = 0; i < kVPerWarp; ++i) {
+                    const float d = g.w * (__bfloat162float(s_vz[dt][2][vr[i]]) - warp_reduce_sum(dot[i]));
+                    s[i].x = fmaf(d, k2.x, s[i].x);
+                    s[i].y = fmaf(d, k2.y, s[i].y);
+                    s[i].z = fmaf(d, k2.z, s[i].z);
+                    s[i].w = fmaf(d, k2.w, s[i].w);
+                }
+            }
+            float od[kVPerWarp];
+#pragma unroll
+            for (int i = 0; i < kVPerWarp; ++i) od[i] = dot4_f4(s[i], qv);
+#pragma unroll
+            for (int i = 0; i < kVPerWarp; ++i) {
+                const float o = warp_reduce_sum(od[i]);
+                if (lane == 0) {
+                    const float z = __bfloat162float(s_vz[dt][3][vr[i]]);
+                    gated_out_f32[(static_cast<size_t>(t0 + dt) * n_heads + head) * kVDim + vr[i]] =
+                        o * (z / (1.0f + __expf(-z)));
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int i = 0; i < kVPerWarp; ++i) {
+        *sp[i] = s[i];
+    }
+}
+
 // Group RMSNorm over v_dim = 64 -> BF16 [T, n_heads * 64] (2 warps = 64 threads per (head, tok)).
 __device__ void gdp_o_rmsnorm_stage(
     int head,
@@ -795,6 +926,18 @@ extern "C" __global__ __launch_bounds__(kWarpStepWarps * 32) void gdp_rank3_warp
                                  ssm_state, ssm_snapshots, gated_out_f32, num_tokens, n_heads);
 }
 
+extern "C" __global__ __launch_bounds__(256) void gdp_rank3_warp_step_hm_ilp_kernel(
+    const float* __restrict__ qk_norm_hm,
+    const __nv_bfloat16* __restrict__ vz_hm,
+    const float* __restrict__ gates_hm,
+    float* __restrict__ ssm_state,
+    float* __restrict__ gated_out_f32,
+    int num_tokens,
+    int n_heads) {
+    gdp_rank3_warp_step_hm_ilp_stage<8>(blockIdx.x, blockIdx.y, threadIdx.x, qk_norm_hm, vz_hm, gates_hm,
+                                        ssm_state, gated_out_f32, num_tokens, n_heads);
+}
+
 extern "C" __global__ __launch_bounds__(64) void gdp_o_rmsnorm_kernel(
     const float* __restrict__ gated_out_f32,
     const float* __restrict__ o_norm_w,
@@ -894,8 +1037,14 @@ void launch_gdp_rank3_fast(
         const dim3 lgrid(n_heads, num_tokens);
         gdp_l2norm_prep_kernel<<<lgrid, 128, 0, stream>>>(
             qkv_silu, gdp_in_buf, in_stride, a_log, dt_bias, vz_hm, qk_norm_f32, gates_f32, num_tokens, n_heads, d_conv);
-        gdp_rank3_warp_step_hm_kernel<<<wgrid, kWarpStepWarps * 32, 0, stream>>>(
-            qk_norm_f32, vz_hm, gates_f32, ssm_state, ssm_snapshots, gated_out_f32, num_tokens, n_heads);
+        if (ssm_snapshots == nullptr) {
+            const dim3 ilp_grid(kVDim / 16, n_heads);
+            gdp_rank3_warp_step_hm_ilp_kernel<<<ilp_grid, 256, 0, stream>>>(
+                qk_norm_f32, vz_hm, gates_f32, ssm_state, gated_out_f32, num_tokens, n_heads);
+        } else {
+            gdp_rank3_warp_step_hm_kernel<<<wgrid, kWarpStepWarps * 32, 0, stream>>>(
+                qk_norm_f32, vz_hm, gates_f32, ssm_state, ssm_snapshots, gated_out_f32, num_tokens, n_heads);
+        }
     }
     const dim3 ngrid(n_heads, num_tokens);
     gdp_o_rmsnorm_kernel<<<ngrid, kVDim, 0, stream>>>(
