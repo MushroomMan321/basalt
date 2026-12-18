@@ -129,6 +129,24 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     }
     g.has_vision = bool_or(meta.get("has_vision"), false);
 
+    // Non-routed tensor directory (from `meta.tensors`, offsets relative to `gguf` section)
+    p.tensors.clear();
+    const core::ModelFile::Section* gg_sec = p.file.find("gguf");
+    if (const Json* tdir = meta.get("tensors"); tdir && tdir->is_object() && gg_sec != nullptr) {
+        for (const auto& [name, entry] : tdir->members) {
+            if (!entry.is_object()) continue;
+            TensorRef tr;
+            tr.name = name;
+            tr.type = int_or(entry.get("type_id"), 0);
+            tr.offset = gg_sec->offset + static_cast<uint64_t>(i64_or(entry.get("offset"), 0));
+            tr.bytes = static_cast<uint64_t>(i64_or(entry.get("bytes"), 0));
+            if (const Json* sh = entry.get("shape"); sh && sh->is_array()) {
+                for (const Json& dim : sh->items) tr.shape.push_back(dim.u64());
+            }
+            p.tensors.emplace(name, std::move(tr));
+        }
+    }
+
     // Trunk experts.layout
     p.experts_range = p.file.range("experts");
     if (p.file.find("experts.layout") != nullptr) {

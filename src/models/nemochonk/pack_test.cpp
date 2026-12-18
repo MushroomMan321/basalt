@@ -1,15 +1,19 @@
 // src/models/nemochonk/pack_test.cpp - CPU unit tests for NemoChonk hybrid pattern, v8 non-gated layout,
 // CLI flags, adaptive MTP depth gate, and Tekken v15 pre-tokenizer.
+#include "basalt/core/model_file.hpp"
+#include "basalt/artifact/gguf_reader.hpp"
 #include "basalt/kernels/cpu/expert_layout.hpp"
 #include "basalt/kernels/cpu/native_expert.hpp"
 #include "basalt/model/flags.hpp"
 #include "models/nemochonk/adapter.hpp"
 #include "models/nemochonk/meta.hpp"
+#include "models/nemochonk/model.hpp"
 #include "models/nemochonk/options.hpp"
 #include "models/nemochonk/pack.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -113,6 +117,70 @@ static void test_adapter_flags() {
     CHECK(adaptive_mtp_depth(3, 0.40, true) == 1);
     CHECK(adaptive_mtp_depth(3, 0.25, true) == 0);
     CHECK(adaptive_mtp_depth(3, 0.25, false) == 3);
+
+    // Verify resolved options flow from Adapter::finish_flags into make_model()
+    auto lm = ad->make_model();
+    auto* nm = dynamic_cast<NemoChonkModel*>(lm.get());
+    CHECK(nm != nullptr);
+    CHECK(nm->config().draft_lm_head == DraftLmHeadMode::Q80Screen);
+    CHECK(nm->config().shortcut_moe_overlap == true);
+    CHECK(nm->config().mtp_depth == 3);
+    CHECK(nm->config().vision_mode == VisionMode::CpuStage);
+    CHECK(nm->config().prefix_cache == true);
+}
+
+static void test_real_pack_cpu() {
+    const std::string pack_path = "/data/models/NemoChonk-Nano-95B-A7B-Preview.basalt";
+    if (!std::filesystem::exists(pack_path)) {
+        std::printf("nemochonk_pack_test: skipping real-pack check (%s not present)\n", pack_path.c_str());
+        return;
+    }
+    Pack pack;
+    std::string err;
+    CHECK(open_pack(pack_path, pack, err));
+    CHECK(pack.geo.n_blocks == 40);
+    CHECK(pack.geo.n_embd == 3072);
+    CHECK(pack.geo.n_vocab == 262144);
+    CHECK(pack.geo.n_expert == 512);
+    CHECK(pack.geo.n_expert_used == 10);
+    CHECK(pack.geo.n_latent == 768);
+    CHECK(pack.geo.n_ff_exp == 4096);
+    CHECK(pack.geo.has_mtp);
+    CHECK(pack.geo.has_vision);
+    CHECK(pack.tensors.size() == 1081);
+    CHECK(pack.tensors.count("token_embd.weight") == 1);
+    CHECK(pack.tensors.count("output.weight") == 1);
+    CHECK(pack.tensors.count("blk.3.attn_q.weight") == 1);
+    CHECK(pack.tensors.at("blk.3.attn_q.weight").type == 46);  // MXFP8 packed
+    CHECK(pack.tensors.count("mtp.linear.weight") == 1);
+    CHECK(pack.tensors.count("mtp.0.ffn_routed_down.weight") == 1);
+    CHECK(pack.mtp_experts.blob_bytes == 3342336ull);
+    CHECK(pack.vision_range.bytes > 3000000000ull);
+
+    int moe_blocks = 0;
+    for (int b = 0; b < pack.geo.n_blocks; ++b) {
+        if (pack.has_experts(b)) {
+            CHECK(pack.experts[static_cast<size_t>(b)].blob_bytes == 3342336ull);
+            CHECK(pack.experts[static_cast<size_t>(b)].non_gated);
+            ++moe_blocks;
+        }
+    }
+    CHECK(moe_blocks == 28);
+
+    // Verify ModelFile::register_gguf_view() + GgufFile + Adapter::validate/describe on the real 62 GB pack!
+    CHECK(pack.file.register_gguf_view(err));
+    basalt::GgufFile gf(pack_path);
+    auto ad = make_adapter();
+    CHECK(ad->validate(gf).empty());
+    const basalt::model::ModelDesc d = ad->describe(gf);
+    CHECK(d.arch == "nemochonk");
+    CHECK(d.n_layers == 40);
+    CHECK(d.n_embd == 3072);
+    CHECK(d.n_vocab == 262144);
+    CHECK(d.n_expert == 512);
+    CHECK(d.n_expert_used == 10);
+    std::printf("nemochonk_pack_test: verified real 62 GB pack (%zu tensors, 28 trunk + 1 MTP MoE layers)\n",
+                pack.tensors.size());
 }
 
 static void test_pretok_nemochonk() {
@@ -136,6 +204,7 @@ int main() {
     test_v8_nongated_expert_layout();
     test_adapter_flags();
     test_pretok_nemochonk();
+    test_real_pack_cpu();
     std::printf("nemochonk_pack_test: ALL PASSED\n");
     return 0;
 }

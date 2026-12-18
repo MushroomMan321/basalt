@@ -75,9 +75,18 @@ struct VisionTensorRef {
     uint64_t bytes = 0;
 };
 
+struct TensorRef {
+    std::string name;
+    int type = 0;
+    std::vector<uint64_t> shape;
+    uint64_t offset = 0;  ///< absolute file offset
+    uint64_t bytes = 0;
+};
+
 struct Pack {
     core::ModelFile file;
     Geometry geo;
+    std::map<std::string, TensorRef> tensors;  ///< all non-routed trunk + MTP tensors from `gguf`
     std::vector<ExpertLayerInfo> experts;      ///< indexed by logical block [0..n_blocks-1]
     core::FileRange experts_range;
     ExpertLayerInfo mtp_experts;
@@ -85,6 +94,13 @@ struct Pack {
     core::FileRange vision_range;
     std::vector<VisionTensorRef> vision_tensors;
 
+    const TensorRef* find(const std::string& n) const {
+        auto it = tensors.find(n);
+        return it == tensors.end() ? nullptr : &it->second;
+    }
+    const TensorRef* find(int block, const char* suffix) const {
+        return find("blk." + std::to_string(block) + "." + suffix);
+    }
     bool has_experts(int block) const {
         return block >= 0 && block < static_cast<int>(experts.size()) && experts[static_cast<size_t>(block)].blob_bytes > 0;
     }

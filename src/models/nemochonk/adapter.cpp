@@ -25,7 +25,7 @@ public:
 
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
 
-    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<NemoChonkModel>(); }
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<NemoChonkModel>(resolved_cfg_); }
 
     const char* model_name(const core::Json&) const override { return "NemoChonk-Nano-95B-A7B-Preview"; }
 
@@ -161,8 +161,12 @@ public:
         if (o->mtp_depth > 0 && !o->spec_given) {
             o->spec = 1 + o->mtp_depth;
         }
+        resolved_cfg_ = *o;
         return std::nullopt;
     }
+
+private:
+    mutable NemoChonkOptions resolved_cfg_;
 };
 
 }  // namespace

@@ -1,29 +1,44 @@
-// src/models/nemochonk/session.hpp - Per-conversation NemoChonk session (GDP checkpoints, 4-slot MTP rollback, adaptive gate).
+// src/models/nemochonk/session.hpp - Per-conversation NemoChonk session: 40-block trunk, 4-slot GDP rollback,
+// sequential MoE MTP depth-3 drafting, --prefix-cache GDP checkpoints, and adaptive VRAM hit-rate gate.
 #pragma once
 
 #include "basalt/model/adapter.hpp"
 #include "models/nemochonk/model.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace basalt::models::nemochonk {
 
+class NemoChonkForward;
+
 class NemoChonkSession final : public model::ModelSession {
 public:
     explicit NemoChonkSession(const NemoChonkModel& model);
-    ~NemoChonkSession() override = default;
+    ~NemoChonkSession() override;
+
+    model::Result init_device(int64_t max_context);
 
     model::Result decode_window(const model::DecodeRequest& r) override;
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    model::Result decode_kept(ModelSession* const* sessions, const int* kept, int n) override;
 
     int max_window() const override;
     bool copy_drafts() const override { return true; }
+
+    model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
+    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+    model::Result copy_logits(int row, float* out) override;
 
     /// Prefix-cache checkpoint support (GDP recurrent SSM + conv1d states across 32 M layers).
     size_t running_bytes() const override;
     model::Result running_state(int64_t pos, bool save, core::RunningState& s) override;
     model::Result running_restored(int64_t pos, const uint8_t* head) override;
+
+    ExpertCounts expert_counts() const override;
+    std::vector<CardExperts> experts_by_card() const override;
+    int64_t kv_bytes() const override;
 
     /// Live adaptive MTP depth given current VRAM expert cache hit rate.
     int effective_mtp_depth(double vram_hit_rate) const;
@@ -32,8 +47,11 @@ public:
 
 private:
     const NemoChonkModel& model_;
+    std::unique_ptr<NemoChonkForward> fwd_;
     int64_t current_pos_ = 0;
     size_t gdp_state_bytes_ = 0;
+    std::vector<int32_t> pending_draft_ids_;
+    std::vector<float> pending_draft_conf_;
 };
 
 }  // namespace basalt::models::nemochonk

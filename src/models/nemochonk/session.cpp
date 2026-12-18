@@ -1,6 +1,11 @@
-// src/models/nemochonk/session.cpp - NemoChonk session runtime hooks (GDP prefix checkpoints, MTP depth gate).
+// src/models/nemochonk/session.cpp - NemoChonk session runtime: trunk forward, 4-slot GDP rollback, MTP drafting, checkpoints.
 #include "models/nemochonk/session.hpp"
 
+#include "basalt/core/expert_tier.hpp"
+#include "models/nemochonk/forward.hpp"
+#include "models/nemochonk/meta.hpp"
+
+#include <algorithm>
 #include <sstream>
 
 namespace basalt::models::nemochonk {
@@ -20,6 +25,13 @@ NemoChonkSession::NemoChonkSession(const NemoChonkModel& model) : model_(model) 
                                (static_cast<size_t>(g.gdp_k_dim) + static_cast<size_t>(g.gdp_v_dim)));
     const size_t conv_per_layer = d_conv * static_cast<size_t>(g.gdp_conv_k - 1) * sizeof(uint16_t);
     gdp_state_bytes_ = static_cast<size_t>(n_gdp) * (ssm_per_layer + conv_per_layer);
+}
+
+NemoChonkSession::~NemoChonkSession() = default;
+
+model::Result NemoChonkSession::init_device(int64_t max_context) {
+    fwd_ = std::make_unique<NemoChonkForward>(model_);
+    return fwd_->init(max_context);
 }
 
 int NemoChonkSession::max_window() const {
@@ -43,36 +55,132 @@ model::Result NemoChonkSession::running_state(int64_t pos, bool save, core::Runn
     if (pos < 0 || pos > current_pos_) {
         return {model::Status::Refused, "nemochonk: checkpoint position out of bounds"};
     }
-    s = core::RunningState{};
+    if (fwd_) {
+        fwd_->fill_running_state(s);
+    } else {
+        s = core::RunningState{};
+    }
     return {};
 }
 
 model::Result NemoChonkSession::running_restored(int64_t pos, const uint8_t* head) {
     (void) head;
     current_pos_ = pos;
+    if (fwd_) fwd_->set_committed_pos(pos);
     return {};
 }
 
 model::Result NemoChonkSession::decode_window(const model::DecodeRequest& r) {
     if (r.n_tokens <= 0) return {};
+    if (!fwd_) {
+        return {model::Status::Error, "nemochonk: session device state not initialized"};
+    }
     if (r.pos == 0) current_pos_ = 0;
+    const bool save_snaps = r.n_tokens > 1 && r.n_tokens <= kGdpRollbackSlots;
+    if (model::Result res = fwd_->run_trunk(r.tokens, r.n_tokens, r.pos, /*compute_logits=*/true, save_snaps); !res.ok()) {
+        return res;
+    }
+    if (model::Result res = fwd_->sample_window(r); !res.ok()) {
+        return res;
+    }
     current_pos_ = r.pos + r.n_tokens;
-    return {model::Status::NotImplemented, "nemochonk: live GPU decode execution arrives in Phase 2"};
+    return {};
 }
 
 model::Result NemoChonkSession::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_tokens <= 0) return {};
+    if (!fwd_) {
+        return {model::Status::Error, "nemochonk: session device state not initialized"};
+    }
     if (r.pos == 0) current_pos_ = 0;
-    current_pos_ = r.pos + r.n_tokens;
-    return {model::Status::NotImplemented, "nemochonk: live GPU prefill execution arrives in Phase 2"};
+
+    int done = 0;
+    while (done < r.n_tokens) {
+        if (r.stop && r.stop()) break;
+        const int cur = std::min(kPrefillChunk, r.n_tokens - done);
+        if (model::Result res = fwd_->run_trunk(r.tokens + done, cur, r.pos + done,
+                                                /*compute_logits=*/false, /*save_gdp_snapshots=*/false);
+            !res.ok()) {
+            return res;
+        }
+        done += cur;
+        current_pos_ = r.pos + done;
+        if (r.progress) r.progress(done);
+    }
+    return {};
+}
+
+model::Result NemoChonkSession::decode_kept(ModelSession* const* sessions, const int* kept, int n) {
+    for (int i = 0; i < n; ++i) {
+        auto* s = dynamic_cast<NemoChonkSession*>(sessions[i]);
+        if (!s || !s->fwd_) continue;
+        if (model::Result res = s->fwd_->commit_window(kept[i]); !res.ok()) return res;
+        s->current_pos_ = s->fwd_->committed_pos();
+    }
+    return {};
+}
+
+model::Result NemoChonkSession::draft_begin(int32_t anchor, int64_t pos, int n) {
+    pending_draft_ids_.clear();
+    pending_draft_conf_.clear();
+    if (!fwd_ || model_.config().mtp_depth <= 0 || !model_.geo().has_mtp) return {};
+    return fwd_->draft(anchor, pos, n, pending_draft_ids_, pending_draft_conf_);
+}
+
+model::Result NemoChonkSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) {
+    const int avail = std::min(max_n, static_cast<int>(pending_draft_ids_.size()));
+    n = 0;
+    for (int j = 0; j < avail; ++j) {
+        if (need && !need(pending_draft_conf_.data(), j, avail)) break;
+        ids[n] = pending_draft_ids_[static_cast<size_t>(j)];
+        if (conf) conf[n] = pending_draft_conf_[static_cast<size_t>(j)];
+        ++n;
+    }
+    return {};
+}
+
+model::Result NemoChonkSession::copy_logits(int row, float* out) {
+    if (!fwd_) return {model::Status::Error, "nemochonk: session device state not initialized"};
+    return fwd_->copy_logits(row, out);
+}
+
+model::ModelSession::ExpertCounts NemoChonkSession::expert_counts() const {
+    ExpertCounts c;
+    if (const core::ExpertTier* t = model_.tier()) {
+        c.hits = t->hits();
+        c.lookups = t->lookups();
+        c.offloaded = t->offloaded();
+        c.files = t->file_lookups();
+    }
+    return c;
+}
+
+std::vector<model::ModelSession::CardExperts> NemoChonkSession::experts_by_card() const {
+    std::vector<CardExperts> out;
+    if (const core::ExpertTier* t = model_.tier()) {
+        for (const core::ExpertTier::CardSlots& cs : t->slots_by_card()) {
+            out.push_back({cs.device, cs.slots, cs.bytes});
+        }
+    }
+    return out;
+}
+
+int64_t NemoChonkSession::kv_bytes() const {
+    return fwd_ ? static_cast<int64_t>(fwd_->kv_bytes()) : -1;
 }
 
 std::string NemoChonkSession::info_words() const {
+    const char* vis = model_.config().vision_mode == VisionMode::Resident ? "resident"
+                    : model_.config().vision_mode == VisionMode::CpuStage ? "cpu-stage"
+                                                                          : "off";
+    const char* head = model_.config().draft_lm_head == DraftLmHeadMode::Q80Screen ? "q80-screen" : "bf16";
     std::ostringstream os;
     os << "arch=nemochonk"
        << " mtp_depth=" << model_.config().mtp_depth
        << " mtp_adaptive=" << (model_.config().mtp_adaptive ? 1 : 0)
+       << " draft_head=" << head
        << " shortcut_overlap=" << (model_.config().shortcut_moe_overlap ? 1 : 0)
+       << " vision=" << vis
        << " prefix_cache=" << (model_.config().prefix_cache ? 1 : 0);
     return os.str();
 }

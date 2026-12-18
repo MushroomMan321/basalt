@@ -6,6 +6,8 @@ add_library(nemochonk_kernels STATIC
     src/models/nemochonk/kernels/gdp_rank3.cu
     src/models/nemochonk/kernels/dsa_sparse_mqa.cu
     src/models/nemochonk/kernels/latent_moe.cu
+    src/models/nemochonk/kernels/mxfp8_linear.cu
+    src/models/nemochonk/kernels/nemochonk_ops.cu
 )
 target_include_directories(nemochonk_kernels
     PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -16,6 +18,7 @@ add_library(model_nemochonk STATIC
     src/models/nemochonk/adapter.cpp
     src/models/nemochonk/pack.cpp
     src/models/nemochonk/model.cpp
+    src/models/nemochonk/forward.cpp
     src/models/nemochonk/session.cpp
     src/models/nemochonk/tokenizer/pretok_nemochonk.cpp
 )
@@ -32,22 +35,18 @@ target_link_libraries(model_nemochonk PUBLIC
     kernels_cpu
     core
     ${_gpu_runtime_target}
+    CUDA::cublas
 )
 
 if(BUILD_TESTING)
     add_executable(nemochonk_pack_test
         src/models/nemochonk/pack_test.cpp
-        src/models/nemochonk/pack.cpp
-        src/models/nemochonk/adapter.cpp
-        src/models/nemochonk/model.cpp
-        src/models/nemochonk/session.cpp
-        src/models/nemochonk/tokenizer/pretok_nemochonk.cpp
     )
     target_include_directories(nemochonk_pack_test
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer
                 ${CMAKE_CURRENT_SOURCE_DIR}/include
     )
-    target_link_libraries(nemochonk_pack_test PRIVATE model tokenizer model_file platform kernels_cpu)
+    target_link_libraries(nemochonk_pack_test PRIVATE model_nemochonk model_file platform)
     basalt_cpu_test(NAME nemochonk_pack_test COMMAND nemochonk_pack_test)
 
     add_executable(nemochonk_cpu_offload_oracle_test
