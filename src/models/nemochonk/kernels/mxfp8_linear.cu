@@ -374,6 +374,89 @@ __device__ void mxfp8_linear_fused_bf16_stage(
     }
 }
 
+// Pack BF16 [N, K] -> planar MXFP8 (`codes[N, K]` 32B-aligned + `scales[N, K/32]`).
+__device__ void bf16_to_mxfp8_planar_pack_stage(
+    int row,
+    int blk_group,
+    int tid,
+    const __nv_bfloat16* __restrict__ w_bf16,
+    uint8_t* __restrict__ w_codes,
+    uint32_t* __restrict__ w_scales_u32,
+    int K) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_blocks = K / 128;
+    const int b = blk_group * kWarpsPerBlock + warp;
+    if (b >= n_blocks) return;
+
+    const uint2 raw = *reinterpret_cast<const uint2*>(w_bf16 + static_cast<size_t>(row) * K + b * 128 + lane * 4);
+    const float4 v = bf16x4_to_f4(raw);
+    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+    amax = subwarp8_reduce_max(amax);
+
+    uint8_t e8m0 = 0;
+    float inv_s = 0.0f;
+    ue8m0_from_amax(amax, e8m0, inv_s);
+
+    const uint32_t q4 = f32x4_to_e4m3x4(v.x * inv_s, v.y * inv_s, v.z * inv_s, v.w * inv_s);
+    *reinterpret_cast<uint32_t*>(w_codes + static_cast<size_t>(row) * K + b * 128 + lane * 4) = q4;
+
+    const uint32_t s0 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(e8m0), 0);
+    const uint32_t s1 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(e8m0), 8);
+    const uint32_t s2 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(e8m0), 16);
+    const uint32_t s3 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(e8m0), 24);
+    if (lane == 0) {
+        w_scales_u32[static_cast<size_t>(row) * n_blocks + b] = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+    }
+}
+
+// Repack interleaved block_mxfp8 [N, (K/128)*132] -> planar MXFP8 (`codes[N, K]` + `scales[N, K/32]`).
+__device__ void mxfp8_repack_planar_stage(
+    int row,
+    int blk_group,
+    int tid,
+    const uint8_t* __restrict__ w_block,
+    uint8_t* __restrict__ w_codes,
+    uint32_t* __restrict__ w_scales_u32,
+    int K) {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_blocks = K / 128;
+    const int b = blk_group * kWarpsPerBlock + warp;
+    if (b >= n_blocks) return;
+
+    const uint8_t* src = w_block + (static_cast<size_t>(row) * n_blocks + b) * kMxfp8BlockBytes;
+    *reinterpret_cast<uint32_t*>(w_codes + static_cast<size_t>(row) * K + b * 128 + lane * 4) =
+        *reinterpret_cast<const uint32_t*>(src + 4 + lane * 4);
+    if (lane == 0) {
+        w_scales_u32[static_cast<size_t>(row) * n_blocks + b] = *reinterpret_cast<const uint32_t*>(src);
+    }
+}
+
+// Coalesced streaming dequantize planar MXFP8 -> BF16 (1 thread = 8 codes -> 16B coalesced uint4 store).
+__device__ void mxfp8_planar_dequant_v8ef_stage(
+    int64_t idx,
+    int64_t total_vec8,
+    const uint8_t* __restrict__ w_codes,
+    const uint8_t* __restrict__ w_scales,
+    __nv_bfloat16* __restrict__ w_bf16) {
+    if (idx >= total_vec8) return;
+    const uint2 c = __ldcs(reinterpret_cast<const uint2*>(w_codes) + idx);
+    const float sc = ue8m0_to_f32(__ldg(w_scales + (idx >> 2)));
+    const float4 f0 = e4m3x4_to_f4(c.x);
+    const float4 f1 = e4m3x4_to_f4(c.y);
+    const __nv_bfloat162 b0 = __floats2bfloat162_rn(f0.x * sc, f0.y * sc);
+    const __nv_bfloat162 b1 = __floats2bfloat162_rn(f0.z * sc, f0.w * sc);
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(f1.x * sc, f1.y * sc);
+    const __nv_bfloat162 b3 = __floats2bfloat162_rn(f1.z * sc, f1.w * sc);
+    uint4 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&b0);
+    out.y = *reinterpret_cast<const uint32_t*>(&b1);
+    out.z = *reinterpret_cast<const uint32_t*>(&b2);
+    out.w = *reinterpret_cast<const uint32_t*>(&b3);
+    reinterpret_cast<uint4*>(w_bf16)[idx] = out;
+}
+
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(kBlockThreads) void quant_act_mxfp8_1x32_kernel(
@@ -505,6 +588,70 @@ void launch_mxfp8_dequant_to_bf16(
     const int n_blocks = K / 128;
     const dim3 grid((n_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock, N);
     mxfp8_dequant_to_bf16_kernel<<<grid, kBlockThreads, 0, stream>>>(w_mxfp8, w_bf16, K);
+}
+
+extern "C" __global__ __launch_bounds__(kBlockThreads) void bf16_to_mxfp8_planar_pack_kernel(
+    const __nv_bfloat16* __restrict__ w_bf16,
+    uint8_t* __restrict__ w_codes,
+    uint32_t* __restrict__ w_scales_u32,
+    int K) {
+    bf16_to_mxfp8_planar_pack_stage(blockIdx.y, blockIdx.x, threadIdx.x, w_bf16, w_codes, w_scales_u32, K);
+}
+
+extern "C" __global__ __launch_bounds__(kBlockThreads) void mxfp8_repack_planar_kernel(
+    const uint8_t* __restrict__ w_block,
+    uint8_t* __restrict__ w_codes,
+    uint32_t* __restrict__ w_scales_u32,
+    int K) {
+    mxfp8_repack_planar_stage(blockIdx.y, blockIdx.x, threadIdx.x, w_block, w_codes, w_scales_u32, K);
+}
+
+extern "C" __global__ __launch_bounds__(kBlockThreads) void mxfp8_planar_dequant_v8ef_kernel(
+    const uint8_t* __restrict__ w_codes,
+    const uint8_t* __restrict__ w_scales,
+    __nv_bfloat16* __restrict__ w_bf16,
+    int64_t total) {
+    const int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    mxfp8_planar_dequant_v8ef_stage(idx, total, w_codes, w_scales, w_bf16);
+}
+
+void launch_bf16_to_mxfp8_planar_pack(
+    const __nv_bfloat16* w_bf16,
+    uint8_t* w_planar,
+    int N,
+    int K,
+    cudaStream_t stream) {
+    if (N <= 0 || K <= 0) return;
+    const int n_blocks = K / 128;
+    const dim3 grid((n_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock, N);
+    uint32_t* w_scales_u32 = reinterpret_cast<uint32_t*>(w_planar + static_cast<size_t>(N) * K);
+    bf16_to_mxfp8_planar_pack_kernel<<<grid, kBlockThreads, 0, stream>>>(w_bf16, w_planar, w_scales_u32, K);
+}
+
+void launch_mxfp8_repack_planar(
+    const uint8_t* w_block,
+    uint8_t* w_planar,
+    int N,
+    int K,
+    cudaStream_t stream) {
+    if (N <= 0 || K <= 0) return;
+    const int n_blocks = K / 128;
+    const dim3 grid((n_blocks + kWarpsPerBlock - 1) / kWarpsPerBlock, N);
+    uint32_t* w_scales_u32 = reinterpret_cast<uint32_t*>(w_planar + static_cast<size_t>(N) * K);
+    mxfp8_repack_planar_kernel<<<grid, kBlockThreads, 0, stream>>>(w_block, w_planar, w_scales_u32, K);
+}
+
+void launch_mxfp8_planar_dequant_to_bf16(
+    const uint8_t* w_planar,
+    __nv_bfloat16* w_bf16,
+    int N,
+    int K,
+    cudaStream_t stream) {
+    if (N <= 0 || K <= 0) return;
+    const int64_t total_vec8 = static_cast<int64_t>(N) * static_cast<int64_t>(K / 8);
+    const int grid = static_cast<int>((total_vec8 + kBlockThreads - 1) / kBlockThreads);
+    const uint8_t* w_scales = w_planar + static_cast<size_t>(N) * K;
+    mxfp8_planar_dequant_v8ef_kernel<<<grid, kBlockThreads, 0, stream>>>(w_planar, w_scales, w_bf16, total_vec8);
 }
 
 void launch_bf16_to_mxfp8_pack(

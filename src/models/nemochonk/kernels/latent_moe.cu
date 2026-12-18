@@ -24,6 +24,28 @@ constexpr int kMxfp4BlockBytes = 17;  // 1 UE8M0 scale + 16 split-half nibble by
 constexpr int kMaxLatSmem = 1024;     // covers n_lat = 768
 constexpr int kMaxFfSmem = 4096;      // covers n_ff = 4096
 
+struct u32x8 {
+    uint32_t v[8];
+};
+
+__device__ __forceinline__ u32x8 ld_v8_u32_ef(const void* ptr) {
+    u32x8 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        "ld.global.L1::no_allocate.L2::evict_first.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+        : "=r"(out.v[0]), "=r"(out.v[1]), "=r"(out.v[2]), "=r"(out.v[3]),
+          "=r"(out.v[4]), "=r"(out.v[5]), "=r"(out.v[6]), "=r"(out.v[7])
+        : "l"(ptr));
+#else
+    const uint4* p4 = static_cast<const uint4*>(ptr);
+    const uint4 lo = __ldcs(p4);
+    const uint4 hi = __ldcs(p4 + 1);
+    out.v[0] = lo.x; out.v[1] = lo.y; out.v[2] = lo.z; out.v[3] = lo.w;
+    out.v[4] = hi.x; out.v[5] = hi.y; out.v[6] = hi.z; out.v[7] = hi.w;
+#endif
+    return out;
+}
+
 __device__ __forceinline__ float sigmoid_f(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
@@ -235,23 +257,65 @@ __device__ __forceinline__ void mxfp4_w1_body(
     float clamp_scale,
     float inv_clamp) {
     __shared__ __align__(16) float sx[kMaxLatSmem];
-    __shared__ uint32_t s_w32[kW1Warps][34];
+    __shared__ __align__(32) uint32_t s_w_cta[16 * 102];  // 6,528 B = 204 u32x8 for 16 rows x 408 B
     for (int d = tid; d < n_lat; d += 256) {
         sx[d] = __bfloat162float(x_row[d]);
     }
-    __syncthreads();
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int n_blocks = n_lat / 32;
     const size_t row_stride = static_cast<size_t>(n_blocks) * kMxfp4BlockBytes;
+    const int r0_cta = row_block * kW1RowsPerCta;
+    const bool fast_v8 = (n_lat == 768) && (r0_cta + kW1RowsPerCta <= n_ff) &&
+                         ((reinterpret_cast<uintptr_t>(blob) & 31u) == 0u);
 
+    if (fast_v8) {
+        if (tid < 204) {
+            const u32x8* src_v8 = reinterpret_cast<const u32x8*>(blob + static_cast<size_t>(r0_cta) * 408u);
+            reinterpret_cast<u32x8*>(s_w_cta)[tid] = ld_v8_u32_ef(src_v8 + tid);
+        }
+        __syncthreads();
+
+        const int sub_b = lane >> 2;    // 0..7
+        const int j0 = (lane & 3) * 4;  // 0, 4, 8, 12
+#pragma unroll 1
+        for (int r = 0; r < kW1RowsPerWarp; ++r) {
+            const int local_r = r * kW1Warps + warp;
+            const int row = r0_cta + local_r;
+            const uint8_t* w_bytes = reinterpret_cast<const uint8_t*>(s_w_cta + local_r * 102);
+            float acc = 0.0f;
+            for (int b_base = 0; b_base < 24; b_base += 8) {
+                const uint8_t* my_blk = w_bytes + (b_base + sub_b) * kMxfp4BlockBytes;
+                const float d = ue8m0_to_f32(my_blk[0]);
+                const float4 xlo = *reinterpret_cast<const float4*>(sx + (b_base + sub_b) * 32 + j0);
+                const float4 xhi = *reinterpret_cast<const float4*>(sx + (b_base + sub_b) * 32 + 16 + j0);
+                const float2 f0 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 0]));
+                const float2 f1 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 1]));
+                const float2 f2 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 2]));
+                const float2 f3 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 3]));
+                float sub_acc = f0.x * xlo.x + f0.y * xhi.x;
+                sub_acc = fmaf(f1.x, xlo.y, fmaf(f1.y, xhi.y, sub_acc));
+                sub_acc = fmaf(f2.x, xlo.z, fmaf(f2.y, xhi.z, sub_acc));
+                sub_acc = fmaf(f3.x, xlo.w, fmaf(f3.y, xhi.w, sub_acc));
+                acc = fmaf(sub_acc, d, acc);
+            }
+            const float dot = warp_reduce_sum(acc);
+            if (lane == 0) {
+                const float act = clamped_relu2_scalar(dot, clamp_scale, inv_clamp, true);
+                mid_out[static_cast<size_t>(active_idx) * n_ff + row] = __float2bfloat16(act);
+            }
+        }
+        return;
+    }
+
+    __syncthreads();
 #pragma unroll 1
     for (int r = 0; r < kW1RowsPerWarp; ++r) {
-        const int row = row_block * kW1RowsPerCta + r * kW1Warps + warp;
+        const int row = r0_cta + r * kW1Warps + warp;
         if (row < n_ff) {
             const uint8_t* w1_row = blob + static_cast<size_t>(row) * row_stride;
-            const float dot = mxfp4_row_dot_smem_f32_warp(w1_row, sx, s_w32[warp], n_blocks, lane);
+            const float dot = mxfp4_row_dot_smem_f32_warp(w1_row, sx, s_w_cta + warp * 34, n_blocks, lane);
             if (lane == 0) {
                 const float act = clamped_relu2_scalar(dot, clamp_scale, inv_clamp, true);
                 mid_out[static_cast<size_t>(active_idx) * n_ff + row] = __float2bfloat16(act);
@@ -334,7 +398,7 @@ __device__ __forceinline__ void mxfp4_w2_body(
     int n_lat,
     int n_ff) {
     __shared__ __align__(16) __nv_bfloat16 smid[kMaxFfSmem];
-    __shared__ uint32_t s_w32[kW2Warps][34];
+    __shared__ __align__(32) uint32_t s_w32[kW2Warps][272];  // 1,088 B = 34 u32x8 (64 MXFP4 blocks) per warp
     const __nv_bfloat16* mid = mid_in + static_cast<size_t>(active_idx) * n_ff;
     const int n_ff_u4 = n_ff >> 3;
     const uint4* src_u4 = reinterpret_cast<const uint4*>(mid);
@@ -349,12 +413,49 @@ __device__ __forceinline__ void mxfp4_w2_body(
     const int n_blocks = n_ff / 32;
     const size_t row_stride = static_cast<size_t>(n_blocks) * kMxfp4BlockBytes;
     const int row = row_block * kW2RowsPerCta + warp;
-    if (row < n_lat) {
-        const uint8_t* w2_row = blob + w2_offset + static_cast<size_t>(row) * row_stride;
-        const float dot = mxfp4_row_dot_smem_bf16_warp(w2_row, smid, s_w32[warp], n_blocks, lane);
-        if (lane == 0) {
-            atomicAdd(&y_lat_accum[static_cast<size_t>(tok) * n_lat + row], dot * weight);
+    if (row >= n_lat) return;
+
+    const uint8_t* w2_row = blob + w2_offset + static_cast<size_t>(row) * row_stride;
+    float dot = 0.0f;
+    if (n_ff == 4096 && ((reinterpret_cast<uintptr_t>(w2_row) & 31u) == 0u)) {
+        const int sub_b = lane >> 2;    // 0..7
+        const int j0 = (lane & 3) * 4;  // 0, 4, 8, 12
+        const uint8_t* w_bytes = reinterpret_cast<const uint8_t*>(s_w32[warp]);
+        float acc = 0.0f;
+        for (int half = 0; half < 2; ++half) {
+            const u32x8* src_v8 = reinterpret_cast<const u32x8*>(w2_row + static_cast<size_t>(half) * 1088u);
+            u32x8* dst_v8 = reinterpret_cast<u32x8*>(s_w32[warp]);
+            dst_v8[lane] = ld_v8_u32_ef(src_v8 + lane);
+            if (lane < 2) dst_v8[32 + lane] = ld_v8_u32_ef(src_v8 + 32 + lane);
+            __syncwarp();
+            for (int b_off = 0; b_off < 64; b_off += 8) {
+                const int b_cur = half * 64 + b_off + sub_b;
+                const uint8_t* my_blk = w_bytes + (b_off + sub_b) * kMxfp4BlockBytes;
+                const float d = ue8m0_to_f32(my_blk[0]);
+                const uint2 raw_lo = *reinterpret_cast<const uint2*>(smid + b_cur * 32 + j0);
+                const uint2 raw_hi = *reinterpret_cast<const uint2*>(smid + b_cur * 32 + 16 + j0);
+                const float2 xl0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_lo.x));
+                const float2 xl1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_lo.y));
+                const float2 xh0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_hi.x));
+                const float2 xh1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_hi.y));
+                const float2 f0 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 0]));
+                const float2 f1 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 1]));
+                const float2 f2 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 2]));
+                const float2 f3 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 3]));
+                float sub_acc = f0.x * xl0.x + f0.y * xh0.x;
+                sub_acc = fmaf(f1.x, xl0.y, fmaf(f1.y, xh0.y, sub_acc));
+                sub_acc = fmaf(f2.x, xl1.x, fmaf(f2.y, xh1.x, sub_acc));
+                sub_acc = fmaf(f3.x, xl1.y, fmaf(f3.y, xh1.y, sub_acc));
+                acc = fmaf(sub_acc, d, acc);
+            }
+            __syncwarp();
         }
+        dot = warp_reduce_sum(acc);
+    } else {
+        dot = mxfp4_row_dot_smem_bf16_warp(w2_row, smid, s_w32[warp], n_blocks, lane);
+    }
+    if (lane == 0) {
+        atomicAdd(&y_lat_accum[static_cast<size_t>(tok) * n_lat + row], dot * weight);
     }
 }
 

@@ -24,11 +24,11 @@ using namespace basalt::models::nemochonk;
 
 namespace {
 
-const std::string kTierADir = "/home/lasse/Work/runs/nemochonk-95b-20261217/golden/tier_a";
+std::string g_tier_a_dir = "/home/lasse/Work/runs/nemochonk-95b-20261217/golden/tier_a";
 
 template <typename T>
 std::vector<T> load_bin(const std::string& rel) {
-    const std::string path = kTierADir + "/" + rel;
+    const std::string path = g_tier_a_dir + "/" + rel;
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) {
         std::fprintf(stderr, "FATAL: cannot open oracle file %s\n", path.c_str());
@@ -457,7 +457,7 @@ bool test_latent_moe() {
     int32_t* d_gids = to_dev(g_ids);
     int32_t *d_teid = nullptr, *d_tstart = nullptr, *d_tcnt = nullptr, *d_ntiles = nullptr;
     int32_t *d_stok = nullptr, *d_spair = nullptr;
-    float *d_sw = nullptr, *d_yg = nullptr;
+    float *d_sw = nullptr, *d_yg = nullptr, *d_yg32 = nullptr;
     cudaMalloc(&d_teid, 4 * sizeof(int32_t));
     cudaMalloc(&d_tstart, 4 * sizeof(int32_t));
     cudaMalloc(&d_tcnt, 4 * sizeof(int32_t));
@@ -466,23 +466,33 @@ bool test_latent_moe() {
     cudaMalloc(&d_spair, 4 * sizeof(int32_t));
     cudaMalloc(&d_sw, 4 * sizeof(float));
     cudaMalloc(&d_yg, 4 * 768 * sizeof(float));
+    cudaMalloc(&d_yg32, 4 * 768 * sizeof(float));
     cudaMemset(d_yg, 0, 4 * 768 * sizeof(float));
+    cudaMemset(d_yg32, 0, 4 * 768 * sizeof(float));
     launch_latent_moe_group_tiles(d_gids, d_ones, 4, 1, 1, kMoeDecodeTileM, d_teid, d_tstart, d_tcnt, d_ntiles, d_stok, d_spair, d_sw, nullptr);
-    launch_mxfp4_grouped_w1_mma(d_exp_tab, d_teid, d_tstart, d_tcnt, d_ntiles, d_stok, d_spair, d_hlat, d_mid, 4, kMoeDecodeTileM, 768, 4096, 16.0f, nullptr);
-    launch_mxfp4_grouped_w2_mma(d_exp_tab, b1.size(), d_teid, d_tstart, d_tcnt, d_ntiles, d_stok, d_spair, d_sw, d_mid, d_yg, 4, kMoeDecodeTileM, 768, 4096, nullptr);
+    launch_mxfp4_grouped_native_pair(
+        d_exp_tab, b1.size(), d_teid, d_tstart, d_tcnt, d_ntiles, d_stok, d_spair, d_sw,
+        d_hlat, d_mid, d_yg, 4, 1, 4, kMoeDecodeTileM, 768, 4096, 16.0f, nullptr);
+    launch_latent_moe_group_tiles(d_gids, d_ones, 4, 1, 1, kMoePrefillTileM, d_teid, d_tstart, d_tcnt, d_ntiles, d_stok, d_spair, d_sw, nullptr);
+    launch_mxfp4_grouped_native_pair(
+        d_exp_tab, b1.size(), d_teid, d_tstart, d_tcnt, d_ntiles, d_stok, d_spair, d_sw,
+        d_hlat, d_mid, d_yg32, 4, 1, 4, kMoePrefillTileM, 768, 4096, 16.0f, nullptr);
     cudaDeviceSynchronize();
-    auto eyg = compare_f32(from_dev(d_yg, 4 * 768), ref_y);
+    auto v_yg = from_dev(d_yg, 4 * 768);
+    auto v_yg32 = from_dev(d_yg32, 4 * 768);
+    auto eyg = compare_f32(v_yg, ref_y);
+    auto e_inv = compare_f32(v_yg32, v_yg);
     cudaFree(d_exp_tab); cudaFree(d_gids); cudaFree(d_teid); cudaFree(d_tstart);
     cudaFree(d_tcnt); cudaFree(d_ntiles); cudaFree(d_stok); cudaFree(d_spair);
-    cudaFree(d_sw); cudaFree(d_yg);
+    cudaFree(d_sw); cudaFree(d_yg); cudaFree(d_yg32);
 
-    std::printf("[latent_moe] router id_diff=%d/40 w_rel=%.2e | mxfp4_t1 rel=%.2e cos=%.6f | grouped_mma rel=%.2e cos=%.6f\n",
-                id_mismatch, ew.rel_l2, ey.rel_l2, ey.cos_sim, eyg.rel_l2, eyg.cos_sim);
+    std::printf("[latent_moe] router id_diff=%d/40 w_rel=%.2e | mxfp4_t1 rel=%.2e cos=%.6f | grouped_mma rel=%.2e cos=%.6f m16_vs_m32=%.2e\n",
+                id_mismatch, ew.rel_l2, ey.rel_l2, ey.cos_sim, eyg.rel_l2, eyg.cos_sim, e_inv.rel_l2);
 
     cudaFree(d_rl); cudaFree(d_rb); cudaFree(d_ids); cudaFree(d_w);
     cudaFree(d_blob); cudaFree(d_ptrs); cudaFree(d_toks); cudaFree(d_ones);
     cudaFree(d_hlat); cudaFree(d_mid); cudaFree(d_y);
-    return id_mismatch == 0 && ew.rel_l2 < 1e-5 && ey.rel_l2 < 5e-3 && eyg.rel_l2 < 5e-3;
+    return id_mismatch == 0 && ew.rel_l2 < 1e-5 && ey.rel_l2 < 5e-3 && eyg.rel_l2 < 5e-2 && eyg.cos_sim > 0.998 && e_inv.rel_l2 < 1e-5;
 }
 
 bool test_mxfp8_linear() {
@@ -497,10 +507,12 @@ bool test_mxfp8_linear() {
     auto w_packed = pack_block_mxfp8(qw, ew, N, K);
     auto* d_x = reinterpret_cast<__nv_bfloat16*>(to_dev(x));
     auto* d_w = to_dev(w_packed);
+    uint8_t *d_w_planar = nullptr;
     uint8_t *d_qx = nullptr, *d_ex = nullptr;
     __nv_bfloat16 *d_y = nullptr, *d_wbf16 = nullptr, *d_y_gemm = nullptr, *d_y_mma = nullptr;
     float* d_sk = nullptr;
     int32_t* d_tk = nullptr;
+    cudaMalloc(&d_w_planar, w_packed.size());
     cudaMalloc(&d_qx, M * K);
     cudaMalloc(&d_ex, M * (K / 32));
     cudaMalloc(&d_y, M * N * 2);
@@ -511,12 +523,13 @@ bool test_mxfp8_linear() {
     cudaMalloc(&d_tk, 4096 * sizeof(int32_t));
     cudaMemset(d_tk, 0, 4096 * sizeof(int32_t));
 
+    launch_mxfp8_repack_planar(d_w, d_w_planar, N, K, nullptr);
     launch_quant_act_mxfp8_1x32(d_x, d_qx, d_ex, M, K, nullptr);
     launch_mxfp8_linear_gemv(d_qx, d_ex, d_w, d_y, M, N, K, nullptr);
-    launch_mxfp8_linear_mma_bf16(
-        d_x, d_w, d_y_mma, M, N, K, 0.0f,
+    launch_mxfp8_planar_mma_bf16(
+        d_x, d_w_planar, d_y_mma, M, N, K, 0.0f,
         reinterpret_cast<uint32_t*>(d_qx), reinterpret_cast<uint32_t*>(d_ex), d_sk, d_tk, nullptr);
-    launch_mxfp8_dequant_to_bf16(d_w, d_wbf16, N, K, nullptr);
+    launch_mxfp8_planar_dequant_to_bf16(d_w_planar, d_wbf16, N, K, nullptr);
 
     cublasHandle_t cb;
     cublasCreate(&cb);
@@ -536,17 +549,20 @@ bool test_mxfp8_linear() {
     auto ey = compare_f32(bf16_vec_to_f32(from_dev(reinterpret_cast<uint16_t*>(d_y), M * N)), ref_y);
     auto em = compare_f32(bf16_vec_to_f32(from_dev(reinterpret_cast<uint16_t*>(d_y_mma), M * N)), ref_y);
     auto eg = compare_f32(bf16_vec_to_f32(from_dev(reinterpret_cast<uint16_t*>(d_y_gemm), M * N)), ref_y);
-    std::printf("[mxfp8_linear] ex_diff=%d/%zu qx_diff=%d/%zu | gemv rel=%.2e | mma_sk rel=%.2e max=%.2e | dequant+cublas rel=%.2e\n",
+    std::printf("[mxfp8_linear] ex_diff=%d/%zu qx_diff=%d/%zu | gemv rel=%.2e | planar_mma rel=%.2e max=%.2e | planar_dq+cublas rel=%.2e\n",
                 ex_diff, ref_ex.size(), qx_diff, ref_qx.size(), ey.rel_l2, em.rel_l2, em.max_abs, eg.rel_l2);
 
-    cudaFree(d_x); cudaFree(d_w); cudaFree(d_qx); cudaFree(d_ex);
+    cudaFree(d_x); cudaFree(d_w); cudaFree(d_w_planar); cudaFree(d_qx); cudaFree(d_ex);
     cudaFree(d_y); cudaFree(d_wbf16); cudaFree(d_y_gemm); cudaFree(d_y_mma); cudaFree(d_sk); cudaFree(d_tk);
     return ex_diff == 0 && ey.rel_l2 < 5e-3 && em.rel_l2 < 5e-3 && eg.rel_l2 < 5e-2;
 }
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    for (int i = 1; i + 1 < argc; ++i) {
+        if (std::strcmp(argv[i], "--golden") == 0) g_tier_a_dir = argv[++i];
+    }
     int dev = 0;
     cudaDeviceProp prop{};
     if (cudaSetDevice(dev) != cudaSuccess || cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {

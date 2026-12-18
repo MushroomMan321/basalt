@@ -347,7 +347,7 @@ bool NemoChonkModel::fuse_gdp_inputs(std::string& err) {
             const uint64_t mx8_bytes = total_rows * static_cast<uint64_t>(g.n_embd / 128) * 132ull;
             void* mx8_ptr = nullptr;
             if (cudaMalloc(&mx8_ptr, mx8_bytes) == cudaSuccess) {
-                launch_bf16_to_mxfp8_pack(
+                launch_bf16_to_mxfp8_planar_pack(
                     static_cast<const __nv_bfloat16*>(fused_ptr),
                     static_cast<uint8_t*>(mx8_ptr),
                     static_cast<int>(total_rows), g.n_embd, nullptr);
@@ -371,7 +371,42 @@ bool NemoChonkModel::fuse_gdp_inputs(std::string& err) {
     }
     if (fused_count > 0) {
         basalt::log::info("nemochonk", "fused 6 BF16 GDP input projections -> 1 %s matrix across %d GDP blocks",
-                          cfg_.pack_gdp_mxfp8 ? "MXFP8" : "BF16", fused_count);
+                          cfg_.pack_gdp_mxfp8 ? "planar MXFP8" : "BF16", fused_count);
+    }
+    return true;
+}
+
+bool NemoChonkModel::repack_mxfp8_planar(std::string& err) {
+    uint64_t max_bytes = 0;
+    for (const auto& [name, dt] : dev_) {
+        if (dt.type != 46 || !dt.ptr || dt.shape.size() < 2) continue;
+        if (name.size() >= 13 && name.compare(name.size() - 13, 13, "gdp_in.weight") == 0) continue;
+        if (dt.bytes > max_bytes) max_bytes = dt.bytes;
+    }
+    if (max_bytes == 0) return true;
+
+    void* scratch = nullptr;
+    if (cudaMalloc(&scratch, max_bytes) != cudaSuccess) {
+        err = "nemochonk: out of VRAM allocating planar MXFP8 repack scratch";
+        return false;
+    }
+    int count = 0;
+    for (auto& [name, dt] : dev_) {
+        if (dt.type != 46 || !dt.ptr || dt.shape.size() < 2) continue;
+        if (name.size() >= 13 && name.compare(name.size() - 13, 13, "gdp_in.weight") == 0) continue;
+        const int K = static_cast<int>(dt.shape[0]);
+        const int N = static_cast<int>(dt.shape[1]);
+        const uint64_t expect = static_cast<uint64_t>(N) * static_cast<uint64_t>(K / 128) * 132ull;
+        if ((K % 128) != 0 || dt.bytes != expect) continue;
+        launch_mxfp8_repack_planar(
+            static_cast<const uint8_t*>(dt.ptr), static_cast<uint8_t*>(scratch), N, K, nullptr);
+        cudaMemcpy(dt.ptr, scratch, dt.bytes, cudaMemcpyDeviceToDevice);
+        ++count;
+    }
+    cudaDeviceSynchronize();
+    cudaFree(scratch);
+    if (count > 0) {
+        basalt::log::info("nemochonk", "repacked %d block_mxfp8 tensors to 32B-aligned planar MXFP8 (0 extra VRAM)", count);
     }
     return true;
 }
@@ -389,6 +424,9 @@ model::Result NemoChonkModel::attach(const model::LoadRequest& req,
         return {model::Status::Error, err};
     }
     if (!fuse_gdp_inputs(err)) {
+        return {model::Status::Error, err};
+    }
+    if (!repack_mxfp8_planar(err)) {
         return {model::Status::Error, err};
     }
 

@@ -3,6 +3,7 @@
 
 add_library(nemochonk_kernels_a STATIC
     src/models/nemochonk/kernels/mxfp8_mma.cu
+    src/models/nemochonk/kernels/mxfp4_mma.cu
 )
 set_target_properties(nemochonk_kernels_a PROPERTIES CUDA_ARCHITECTURES ${BASALT_CUDA_ARCH_A})
 target_include_directories(nemochonk_kernels_a

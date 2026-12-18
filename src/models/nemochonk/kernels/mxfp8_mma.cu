@@ -394,7 +394,416 @@ extern "C" __global__ void __launch_bounds__(32, 4) mxfp8_mma_w1_n16_cpa_kernel(
         x_u32, xs_u32, w_mxfp8, y_bf16, splitk_buf, tickets, num_tokens, N, K, clamp_scale, inv_clamp);
 }
 
+struct u32x8 {
+    uint32_t v[8];
+};
+
+__device__ __forceinline__ u32x8 ld_v8_u32_ef(const void* ptr) {
+    u32x8 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        "ld.global.L1::no_allocate.L2::evict_first.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+        : "=r"(out.v[0]), "=r"(out.v[1]), "=r"(out.v[2]), "=r"(out.v[3]),
+          "=r"(out.v[4]), "=r"(out.v[5]), "=r"(out.v[6]), "=r"(out.v[7])
+        : "l"(ptr));
+#else
+    const uint4* p4 = static_cast<const uint4*>(ptr);
+    const uint4 lo = __ldcs(p4);
+    const uint4 hi = __ldcs(p4 + 1);
+    out.v[0] = lo.x; out.v[1] = lo.y; out.v[2] = lo.z; out.v[3] = lo.w;
+    out.v[4] = hi.x; out.v[5] = hi.y; out.v[6] = hi.z; out.v[7] = hi.w;
+#endif
+    return out;
+}
+
+// 1-warp (32-thread) 256-bit `v8.u32 L1::no_allocate.L2::evict_first` row-streaming planar MXFP8 Tensor Core MMA.
+// Supports CHUNK_B = 8 (1024B/row contiguous 32-lane stream) and CHUNK_B = 4 (512B/row, 2 rows/iter) and CHUNK_B = 1 (128B/row),
+// with PDL early weight fetch overlap and optional ticketed GPU-scope Split-K for small-N shapes.
+template <int NTILES, int CHUNK_B, bool ALLOW_SPLITK>
+__device__ void mxfp8_planar_mma_w1_stage(
+    int row_block,
+    int tok_block,
+    int k_split,
+    int grid_x,
+    int k_splits,
+    int lane,
+    const uint32_t* __restrict__ x_u32,
+    const uint32_t* __restrict__ xs_u32,
+    const uint8_t* __restrict__ w_codes,
+    const uint32_t* __restrict__ w_scales_u32,
+    __nv_bfloat16* __restrict__ y_bf16,
+    float* __restrict__ splitk_buf,
+    int32_t* __restrict__ tickets,
+    int num_tokens,
+    int N,
+    int K,
+    float clamp_scale,
+    float inv_clamp) {
+    constexpr int kTileT = NTILES * 8;
+    constexpr int kChunkU32 = CHUNK_B * 32;
+    constexpr int kSmemStride = kChunkU32 + 8;  // 32B-aligned stride with zero bank conflicts
+    __shared__ __align__(32) uint32_t sw[kMmaRowsPerWarp][kSmemStride];
+
+    const int tok_base = tok_block * kTileT;
+    const int valid_t = min(kTileT, num_tokens - tok_base);
+    const int r0 = row_block * kMmaRowsPerWarp;
+    if (r0 >= N) {
+        basalt::kernels::pdl_wait();
+        return;
+    }
+
+    const int n_blocks = K / 128;
+    const int n_chunks = n_blocks / CHUNK_B;
+    const int c_begin = ALLOW_SPLITK ? ((n_chunks * k_split) / k_splits) : 0;
+    const int c_end = ALLOW_SPLITK ? ((n_chunks * (k_split + 1)) / k_splits) : n_chunks;
+    const int k_u32 = K / 4;
+
+    const int group = lane >> 2;
+    const int tig = lane & 3;
+    const int sfa_row = ((lane & 1) << 3) | group;
+    const uint32_t* w_base = reinterpret_cast<const uint32_t*>(w_codes) + static_cast<size_t>(r0) * k_u32;
+    const uint32_t* ws_base = w_scales_u32 + static_cast<size_t>(r0) * n_blocks;
+    const int valid_rows = min(kMmaRowsPerWarp, N - r0);
+
+    auto load_chunk = [&](int c) {
+        if constexpr (CHUNK_B == 8) {
+            const size_t col_off = static_cast<size_t>(c) * 256u;
+            if (valid_rows == kMmaRowsPerWarp) {
+#pragma unroll 1
+                for (int rr = 0; rr < kMmaRowsPerWarp; rr += 4) {
+                    const u32x8 v0 = ld_v8_u32_ef(reinterpret_cast<const u32x8*>(w_base + static_cast<size_t>(rr + 0) * k_u32 + col_off) + lane);
+                    const u32x8 v1 = ld_v8_u32_ef(reinterpret_cast<const u32x8*>(w_base + static_cast<size_t>(rr + 1) * k_u32 + col_off) + lane);
+                    const u32x8 v2 = ld_v8_u32_ef(reinterpret_cast<const u32x8*>(w_base + static_cast<size_t>(rr + 2) * k_u32 + col_off) + lane);
+                    const u32x8 v3 = ld_v8_u32_ef(reinterpret_cast<const u32x8*>(w_base + static_cast<size_t>(rr + 3) * k_u32 + col_off) + lane);
+                    reinterpret_cast<u32x8*>(sw[rr + 0])[lane] = v0;
+                    reinterpret_cast<u32x8*>(sw[rr + 1])[lane] = v1;
+                    reinterpret_cast<u32x8*>(sw[rr + 2])[lane] = v2;
+                    reinterpret_cast<u32x8*>(sw[rr + 3])[lane] = v3;
+                }
+            } else {
+                for (int rr = 0; rr < valid_rows; ++rr) {
+                    reinterpret_cast<u32x8*>(sw[rr])[lane] =
+                        ld_v8_u32_ef(reinterpret_cast<const u32x8*>(w_base + static_cast<size_t>(rr) * k_u32 + col_off) + lane);
+                }
+            }
+        } else if constexpr (CHUNK_B == 4) {
+            const size_t col_off = static_cast<size_t>(c) * 128u;
+            const int rsub = lane >> 4;
+            const int lsub = lane & 15;
+            if (valid_rows == kMmaRowsPerWarp) {
+#pragma unroll 1
+                for (int rr = 0; rr < kMmaRowsPerWarp; rr += 4) {
+                    const u32x8 v0 = ld_v8_u32_ef(reinterpret_cast<const u32x8*>(w_base + static_cast<size_t>(rr + rsub) * k_u32 + col_off) + lsub);
+                    const u32x8 v1 = ld_v8_u32_ef(reinterpret_cast<const u32x8*>(w_base + static_cast<size_t>(rr + 2 + rsub) * k_u32 + col_off) + lsub);
+                    reinterpret_cast<u32x8*>(sw[rr + rsub])[lsub] = v0;
+                    reinterpret_cast<u32x8*>(sw[rr + 2 + rsub])[lsub] = v1;
+                }
+            } else {
+                for (int rr = 0; rr < kMmaRowsPerWarp; rr += 2) {
+                    if (rr + rsub < valid_rows) {
+                        reinterpret_cast<u32x8*>(sw[rr + rsub])[lsub] =
+                            ld_v8_u32_ef(reinterpret_cast<const u32x8*>(w_base + static_cast<size_t>(rr + rsub) * k_u32 + col_off) + lsub);
+                    }
+                }
+            }
+        } else {
+            const size_t col_off = static_cast<size_t>(c) * 32u;
+            const int rsub = lane >> 2;
+            const int lsub = lane & 3;
+            if (rsub < valid_rows) {
+                reinterpret_cast<u32x8*>(sw[rsub])[lsub] =
+                    ld_v8_u32_ef(reinterpret_cast<const u32x8*>(w_base + static_cast<size_t>(rsub) * k_u32 + col_off) + lsub);
+            }
+            if (rsub + 8 < valid_rows) {
+                reinterpret_cast<u32x8*>(sw[rsub + 8])[lsub] =
+                    ld_v8_u32_ef(reinterpret_cast<const u32x8*>(w_base + static_cast<size_t>(rsub + 8) * k_u32 + col_off) + lsub);
+            }
+        }
+    };
+
+    float acc[NTILES][4];
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        acc[nt][0] = 0.0f;
+        acc[nt][1] = 0.0f;
+        acc[nt][2] = 0.0f;
+        acc[nt][3] = 0.0f;
+    }
+
+    if (c_begin >= c_end) {
+        basalt::kernels::pdl_wait();
+    }
+
+    for (int c = c_begin; c < c_end; ++c) {
+        load_chunk(c);
+        if (c == c_begin) {
+            // First constant weight fetch overlapped with quant_act via PDL!
+            basalt::kernels::pdl_wait();
+        }
+        __syncwarp();
+
+        const int b0 = c * CHUNK_B;
+        for (int bc = 0; bc < CHUNK_B; ++bc) {
+            const uint32_t raw_sfa = (sfa_row < valid_rows)
+                ? __ldg(ws_base + static_cast<size_t>(sfa_row) * n_blocks + (b0 + bc))
+                : 0u;
+            const uint32_t sfa = raw_sfa & ~__vcmpeq4(raw_sfa, 0xFFFFFFFFu);
+
+            uint32_t sfb[NTILES];
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int tk = nt * 8 + group;
+                sfb[nt] = (tk < valid_t) ? __ldg(&xs_u32[static_cast<size_t>(tok_base + tk) * n_blocks + (b0 + bc)]) : 0u;
+            }
+
+            const uint32_t* rl = sw[group] + bc * 32;
+            const uint32_t* rh = sw[group + 8] + bc * 32;
+            auto do_ks = [&]<int KS>() {
+                uint32_t af[4] = {
+                    rl[KS * 8 + tig], rh[KS * 8 + tig],
+                    rl[KS * 8 + 4 + tig], rh[KS * 8 + 4 + tig]
+                };
+#pragma unroll
+                for (int nt = 0; nt < NTILES; ++nt) {
+                    const int tk = nt * 8 + group;
+                    uint32_t b0v = 0u, b1v = 0u;
+                    if (tk < valid_t) {
+                        const uint32_t* xp = x_u32 + static_cast<size_t>(tok_base + tk) * k_u32 + (b0 + bc) * 32 + KS * 8;
+                        b0v = __ldg(xp + tig);
+                        b1v = __ldg(xp + 4 + tig);
+                    }
+                    mma_mxfp8_m16n8k32<KS>(acc[nt], af, b0v, b1v, sfa, sfb[nt]);
+                }
+            };
+            do_ks.template operator()<0>();
+            do_ks.template operator()<1>();
+            do_ks.template operator()<2>();
+            do_ks.template operator()<3>();
+        }
+        __syncwarp();
+    }
+
+    if constexpr (!ALLOW_SPLITK) {
+        auto st = [&](int row, int tl, float v) {
+            if (row < N && tl < valid_t) {
+                y_bf16[static_cast<size_t>(tok_base + tl) * N + row] = apply_epilogue_bf16(v, clamp_scale, inv_clamp);
+            }
+        };
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            st(r0 + group,     nt * 8 + tig * 2,     acc[nt][0]);
+            st(r0 + group,     nt * 8 + tig * 2 + 1, acc[nt][1]);
+            st(r0 + group + 8, nt * 8 + tig * 2,     acc[nt][2]);
+            st(r0 + group + 8, nt * 8 + tig * 2 + 1, acc[nt][3]);
+        }
+        return;
+    }
+
+    if (k_splits == 1) {
+        auto st = [&](int row, int tl, float v) {
+            if (row < N && tl < valid_t) {
+                y_bf16[static_cast<size_t>(tok_base + tl) * N + row] = apply_epilogue_bf16(v, clamp_scale, inv_clamp);
+            }
+        };
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            st(r0 + group,     nt * 8 + tig * 2,     acc[nt][0]);
+            st(r0 + group,     nt * 8 + tig * 2 + 1, acc[nt][1]);
+            st(r0 + group + 8, nt * 8 + tig * 2,     acc[nt][2]);
+            st(r0 + group + 8, nt * 8 + tig * 2 + 1, acc[nt][3]);
+        }
+        return;
+    }
+
+    const size_t split_stride = static_cast<size_t>(num_tokens) * N;
+    auto st_partial = [&](int row, int tl, float v) {
+        if (row < N && tl < valid_t) {
+            splitk_buf[static_cast<size_t>(k_split) * split_stride + static_cast<size_t>(tok_base + tl) * N + row] = v;
+        }
+    };
+#pragma unroll
+    for (int nt = 0; nt < NTILES; ++nt) {
+        st_partial(r0 + group,     nt * 8 + tig * 2,     acc[nt][0]);
+        st_partial(r0 + group,     nt * 8 + tig * 2 + 1, acc[nt][1]);
+        st_partial(r0 + group + 8, nt * 8 + tig * 2,     acc[nt][2]);
+        st_partial(r0 + group + 8, nt * 8 + tig * 2 + 1, acc[nt][3]);
+    }
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    __syncwarp();
+
+    int is_last = 0;
+    const int ticket_idx = tok_block * grid_x + row_block;
+    if (lane == 0) {
+        int prev = 0;
+        asm volatile("atom.acq_rel.gpu.add.s32 %0, [%1], 1;" : "=r"(prev) : "l"(tickets + ticket_idx) : "memory");
+        if (prev + 1 == k_splits) is_last = 1;
+    }
+    is_last = __shfl_sync(0xFFFFFFFFu, is_last, 0);
+    if (is_last) {
+        asm volatile("fence.acq_rel.gpu;" ::: "memory");
+        auto red = [&](int row, int tl) {
+            if (row < N && tl < valid_t) {
+                const size_t idx = static_cast<size_t>(tok_base + tl) * N + row;
+                float sum = 0.0f;
+                for (int k = 0; k < k_splits; ++k) sum += __ldcg(&splitk_buf[static_cast<size_t>(k) * split_stride + idx]);
+                y_bf16[idx] = apply_epilogue_bf16(sum, clamp_scale, inv_clamp);
+            }
+        };
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            red(r0 + group,     nt * 8 + tig * 2);
+            red(r0 + group,     nt * 8 + tig * 2 + 1);
+            red(r0 + group + 8, nt * 8 + tig * 2);
+            red(r0 + group + 8, nt * 8 + tig * 2 + 1);
+        }
+        __syncwarp();
+        if (lane == 0) {
+            asm volatile("st.release.gpu.s32 [%0], 0;" :: "l"(tickets + ticket_idx) : "memory");
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(32, 6) mxfp8_planar_mma_n8_c8_kernel(
+    const uint32_t* __restrict__ x_u32, const uint32_t* __restrict__ xs_u32,
+    const uint8_t* __restrict__ w_codes, const uint32_t* __restrict__ w_scales_u32,
+    __nv_bfloat16* __restrict__ y_bf16, float* __restrict__ splitk_buf, int32_t* __restrict__ tickets,
+    int num_tokens, int N, int K, int k_splits, float clamp_scale, float inv_clamp) {
+    mxfp8_planar_mma_w1_stage<1, 8, false>(
+        static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y), static_cast<int>(blockIdx.z),
+        static_cast<int>(gridDim.x), k_splits, static_cast<int>(threadIdx.x),
+        x_u32, xs_u32, w_codes, w_scales_u32, y_bf16, splitk_buf, tickets, num_tokens, N, K, clamp_scale, inv_clamp);
+}
+
+extern "C" __global__ void __launch_bounds__(32, 6) mxfp8_planar_mma_n16_c8_kernel(
+    const uint32_t* __restrict__ x_u32, const uint32_t* __restrict__ xs_u32,
+    const uint8_t* __restrict__ w_codes, const uint32_t* __restrict__ w_scales_u32,
+    __nv_bfloat16* __restrict__ y_bf16, float* __restrict__ splitk_buf, int32_t* __restrict__ tickets,
+    int num_tokens, int N, int K, int k_splits, float clamp_scale, float inv_clamp) {
+    mxfp8_planar_mma_w1_stage<2, 8, false>(
+        static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y), static_cast<int>(blockIdx.z),
+        static_cast<int>(gridDim.x), k_splits, static_cast<int>(threadIdx.x),
+        x_u32, xs_u32, w_codes, w_scales_u32, y_bf16, splitk_buf, tickets, num_tokens, N, K, clamp_scale, inv_clamp);
+}
+
+extern "C" __global__ void __launch_bounds__(32, 8) mxfp8_planar_mma_n8_c4_sk_kernel(
+    const uint32_t* __restrict__ x_u32, const uint32_t* __restrict__ xs_u32,
+    const uint8_t* __restrict__ w_codes, const uint32_t* __restrict__ w_scales_u32,
+    __nv_bfloat16* __restrict__ y_bf16, float* __restrict__ splitk_buf, int32_t* __restrict__ tickets,
+    int num_tokens, int N, int K, int k_splits, float clamp_scale, float inv_clamp) {
+    mxfp8_planar_mma_w1_stage<1, 4, true>(
+        static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y), static_cast<int>(blockIdx.z),
+        static_cast<int>(gridDim.x), k_splits, static_cast<int>(threadIdx.x),
+        x_u32, xs_u32, w_codes, w_scales_u32, y_bf16, splitk_buf, tickets, num_tokens, N, K, clamp_scale, inv_clamp);
+}
+
+extern "C" __global__ void __launch_bounds__(32, 8) mxfp8_planar_mma_n16_c4_sk_kernel(
+    const uint32_t* __restrict__ x_u32, const uint32_t* __restrict__ xs_u32,
+    const uint8_t* __restrict__ w_codes, const uint32_t* __restrict__ w_scales_u32,
+    __nv_bfloat16* __restrict__ y_bf16, float* __restrict__ splitk_buf, int32_t* __restrict__ tickets,
+    int num_tokens, int N, int K, int k_splits, float clamp_scale, float inv_clamp) {
+    mxfp8_planar_mma_w1_stage<2, 4, true>(
+        static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y), static_cast<int>(blockIdx.z),
+        static_cast<int>(gridDim.x), k_splits, static_cast<int>(threadIdx.x),
+        x_u32, xs_u32, w_codes, w_scales_u32, y_bf16, splitk_buf, tickets, num_tokens, N, K, clamp_scale, inv_clamp);
+}
+
+extern "C" __global__ void __launch_bounds__(32, 8) mxfp8_planar_mma_n8_c1_kernel(
+    const uint32_t* __restrict__ x_u32, const uint32_t* __restrict__ xs_u32,
+    const uint8_t* __restrict__ w_codes, const uint32_t* __restrict__ w_scales_u32,
+    __nv_bfloat16* __restrict__ y_bf16, float* __restrict__ splitk_buf, int32_t* __restrict__ tickets,
+    int num_tokens, int N, int K, int k_splits, float clamp_scale, float inv_clamp) {
+    mxfp8_planar_mma_w1_stage<1, 1, false>(
+        static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y), static_cast<int>(blockIdx.z),
+        static_cast<int>(gridDim.x), k_splits, static_cast<int>(threadIdx.x),
+        x_u32, xs_u32, w_codes, w_scales_u32, y_bf16, splitk_buf, tickets, num_tokens, N, K, clamp_scale, inv_clamp);
+}
+
+extern "C" __global__ void __launch_bounds__(32, 8) mxfp8_planar_mma_n16_c1_kernel(
+    const uint32_t* __restrict__ x_u32, const uint32_t* __restrict__ xs_u32,
+    const uint8_t* __restrict__ w_codes, const uint32_t* __restrict__ w_scales_u32,
+    __nv_bfloat16* __restrict__ y_bf16, float* __restrict__ splitk_buf, int32_t* __restrict__ tickets,
+    int num_tokens, int N, int K, int k_splits, float clamp_scale, float inv_clamp) {
+    mxfp8_planar_mma_w1_stage<2, 1, false>(
+        static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y), static_cast<int>(blockIdx.z),
+        static_cast<int>(gridDim.x), k_splits, static_cast<int>(threadIdx.x),
+        x_u32, xs_u32, w_codes, w_scales_u32, y_bf16, splitk_buf, tickets, num_tokens, N, K, clamp_scale, inv_clamp);
+}
+
 }  // namespace
+
+void launch_mxfp8_planar_mma_bf16(
+    const __nv_bfloat16* x_bf16,
+    const uint8_t* w_planar,
+    __nv_bfloat16* y_bf16,
+    int num_tokens,
+    int N,
+    int K,
+    float clamp_relu2_scale,
+    uint32_t* act_u32_scratch,
+    uint32_t* act_scale_scratch,
+    float* splitk_scratch,
+    int32_t* tickets_scratch,
+    cudaStream_t stream) {
+    if (num_tokens <= 0 || N <= 0 || K <= 0 || (K % 128) != 0) return;
+
+    const int n_blocks = K / 128;
+    const uint32_t* w_scales_u32 = reinterpret_cast<const uint32_t*>(w_planar + static_cast<size_t>(N) * K);
+    const float inv_clamp = (clamp_relu2_scale > 0.0f) ? (1.0f / clamp_relu2_scale) : 0.0f;
+
+    basalt::kernels::PdlScope pdl_scope(/*on=*/true, /*first_plain=*/true);
+    basalt::kernels::launch_pdl(
+        mxfp8_quant_act_u32_kernel, dim3(static_cast<unsigned>(num_tokens * n_blocks)), dim3(32), 0, stream,
+        x_bf16, act_u32_scratch, act_scale_scratch, K);
+
+    const int row_blocks = (N + kMmaRowsPerWarp - 1) / kMmaRowsPerWarp;
+    const bool use_c8 = ((n_blocks & 7) == 0) && (row_blocks >= 96);
+    const bool use_c4 = !use_c8 && ((n_blocks & 3) == 0);
+    int k_splits = 1;
+    if (use_c4 && splitk_scratch != nullptr && tickets_scratch != nullptr) {
+        const int n_chunks = n_blocks / 4;
+        if (row_blocks <= 32 && n_chunks >= 4) k_splits = 4;
+        else if (row_blocks < 96 && n_chunks >= 2) k_splits = 2;
+    }
+
+    if (num_tokens <= 8) {
+        const dim3 grid(static_cast<unsigned>(row_blocks), 1u, static_cast<unsigned>(k_splits));
+        if (use_c8) {
+            basalt::kernels::launch_pdl(
+                mxfp8_planar_mma_n8_c8_kernel, grid, dim3(32), 0, stream,
+                act_u32_scratch, act_scale_scratch, w_planar, w_scales_u32, y_bf16, splitk_scratch, tickets_scratch,
+                num_tokens, N, K, 1, clamp_relu2_scale, inv_clamp);
+        } else if (use_c4) {
+            basalt::kernels::launch_pdl(
+                mxfp8_planar_mma_n8_c4_sk_kernel, grid, dim3(32), 0, stream,
+                act_u32_scratch, act_scale_scratch, w_planar, w_scales_u32, y_bf16, splitk_scratch, tickets_scratch,
+                num_tokens, N, K, k_splits, clamp_relu2_scale, inv_clamp);
+        } else {
+            basalt::kernels::launch_pdl(
+                mxfp8_planar_mma_n8_c1_kernel, grid, dim3(32), 0, stream,
+                act_u32_scratch, act_scale_scratch, w_planar, w_scales_u32, y_bf16, splitk_scratch, tickets_scratch,
+                num_tokens, N, K, 1, clamp_relu2_scale, inv_clamp);
+        }
+    } else {
+        const int tok_blocks = (num_tokens + 15) / 16;
+        const dim3 grid(static_cast<unsigned>(row_blocks), static_cast<unsigned>(tok_blocks), static_cast<unsigned>(k_splits));
+        if (use_c8) {
+            basalt::kernels::launch_pdl(
+                mxfp8_planar_mma_n16_c8_kernel, grid, dim3(32), 0, stream,
+                act_u32_scratch, act_scale_scratch, w_planar, w_scales_u32, y_bf16, splitk_scratch, tickets_scratch,
+                num_tokens, N, K, 1, clamp_relu2_scale, inv_clamp);
+        } else if (use_c4) {
+            basalt::kernels::launch_pdl(
+                mxfp8_planar_mma_n16_c4_sk_kernel, grid, dim3(32), 0, stream,
+                act_u32_scratch, act_scale_scratch, w_planar, w_scales_u32, y_bf16, splitk_scratch, tickets_scratch,
+                num_tokens, N, K, k_splits, clamp_relu2_scale, inv_clamp);
+        } else {
+            basalt::kernels::launch_pdl(
+                mxfp8_planar_mma_n16_c1_kernel, grid, dim3(32), 0, stream,
+                act_u32_scratch, act_scale_scratch, w_planar, w_scales_u32, y_bf16, splitk_scratch, tickets_scratch,
+                num_tokens, N, K, 1, clamp_relu2_scale, inv_clamp);
+        }
+    }
+}
 
 void launch_mxfp8_linear_mma_bf16(
     const __nv_bfloat16* x_bf16,

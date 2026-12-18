@@ -73,6 +73,7 @@ private:
     bool open_tiers(const model::LoadRequest& req, core::LoadPlan& reads, std::string& err);
     bool build_draft_q80_screen(std::string& err);
     bool fuse_gdp_inputs(std::string& err);
+    bool repack_mxfp8_planar(std::string& err);
 
     NemoChonkOptions cfg_;
     Pack pack_;

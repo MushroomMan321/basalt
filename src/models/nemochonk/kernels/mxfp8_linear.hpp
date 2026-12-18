@@ -35,12 +35,53 @@ void launch_mxfp8_linear_gemv(
     int K,
     cudaStream_t stream);
 
-/// Dequantize a block_mxfp8 matrix [N, (K/128)*132] -> BF16 [N, K] for cuBLAS prefill GEMM (T > 8).
+/// Dequantize a block_mxfp8 matrix [N, (K/128)*132] -> BF16 [N, K].
 void launch_mxfp8_dequant_to_bf16(
     const uint8_t* w_mxfp8,
     __nv_bfloat16* w_bf16,
     int N,
     int K,
+    cudaStream_t stream);
+
+/// Pack a BF16 weight matrix [N, K] -> planar MXFP8 (`codes[N, K]` 32B-aligned followed by `scales[N, K/32]`).
+void launch_bf16_to_mxfp8_planar_pack(
+    const __nv_bfloat16* w_bf16,
+    uint8_t* w_planar,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+/// Repack interleaved Basalt block_mxfp8 [N, (K/128)*132] -> planar MXFP8 (`codes[N, K]` + `scales[N, K/32]`).
+void launch_mxfp8_repack_planar(
+    const uint8_t* w_block,
+    uint8_t* w_planar,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+/// Vectorized 256-bit dequantize planar MXFP8 (`codes[N, K]` + `scales[N, K/32]`) -> BF16 [N, K] for prefill GEMM.
+void launch_mxfp8_planar_dequant_to_bf16(
+    const uint8_t* w_planar,
+    __nv_bfloat16* w_bf16,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+/// Native Blackwell (`sm_120a`/`sm_121a`) planar MXFP8 Tensor Core linear (`kind::mxf8f6f4.block_scale.m16n8k32`)
+/// with PDL-overlapped 1x32 activation quantization, 256-bit `v8.u32 L1::no_allocate.L2::evict_first` row streaming,
+/// ticketed GPU-scope Split-K for small-N, and optional Clamped-ReLU^2 epilogue for T = 1..16.
+void launch_mxfp8_planar_mma_bf16(
+    const __nv_bfloat16* x_bf16,
+    const uint8_t* w_planar,
+    __nv_bfloat16* y_bf16,
+    int num_tokens,
+    int N,
+    int K,
+    float clamp_relu2_scale,
+    uint32_t* act_u32_scratch,
+    uint32_t* act_scale_scratch,
+    float* splitk_scratch,
+    int32_t* tickets_scratch,
     cudaStream_t stream);
 
 /// Pack a BF16 weight matrix [N, K] -> Basalt block_mxfp8 [N, (K/128)*132] (1x32 UE8M0 + E4M3).

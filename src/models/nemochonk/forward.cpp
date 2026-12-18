@@ -465,18 +465,14 @@ model::Result NemoChonkForward::linear_bf16_or_mxfp8(const DevTensor* w, const _
                                                      int T, int N, int K, float clamp_relu2_scale) {
     if (!w || !w->ptr) return {model::Status::Error, "nemochonk: missing linear weight tensor"};
     if (w->type == kTypeMxfp8) {
-        if (T == 1) {
-            launch_mxfp8_linear_fused_bf16(x, static_cast<const uint8_t*>(w->ptr), y, T, N, K, clamp_relu2_scale, stream_);
-            return {};
-        }
         if (T <= kMaxWindowTokens) {
-            launch_mxfp8_linear_mma_bf16(
+            launch_mxfp8_planar_mma_bf16(
                 x, static_cast<const uint8_t*>(w->ptr), y, T, N, K, clamp_relu2_scale,
                 reinterpret_cast<uint32_t*>(act_fp8_), reinterpret_cast<uint32_t*>(act_scale_),
                 mx8_splitk_buf_, mx8_tickets_, stream_);
             return {};
         }
-        launch_mxfp8_dequant_to_bf16(static_cast<const uint8_t*>(w->ptr), mx8_w_bf16_tmp_, N, K, stream_);
+        launch_mxfp8_planar_dequant_to_bf16(static_cast<const uint8_t*>(w->ptr), mx8_w_bf16_tmp_, N, K, stream_);
         const float alpha = 1.0f, beta = 0.0f;
         const cublasStatus_t st = cublasGemmEx(
             cublas_, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &alpha,
@@ -843,14 +839,10 @@ model::Result NemoChonkForward::finish_moe_routed(const std::string& prefix, con
                 d_topk_ids_, d_topk_w_, T, top_k, g.n_expert, tile_m,
                 d_tile_eid_, d_tile_start_, d_tile_cnt_, d_n_tiles_,
                 d_sorted_tok_, d_sorted_pair_, d_sorted_w_, stream_);
-            launch_mxfp4_grouped_w1_mma(
-                d.d_expert_table, d_tile_eid_, d_tile_start_, d_tile_cnt_, d_n_tiles_,
-                d_sorted_tok_, d_sorted_pair_, h_lat_, moe_mid_,
-                max_tiles, tile_m, n_lat, n_ff_exp, g.clamped_relu2_limit, stream_);
-            launch_mxfp4_grouped_w2_mma(
+            launch_mxfp4_grouped_native_pair(
                 d.d_expert_table, w2_offset, d_tile_eid_, d_tile_start_, d_tile_cnt_, d_n_tiles_,
-                d_sorted_tok_, d_sorted_pair_, d_sorted_w_, moe_mid_, y_lat_accum_,
-                max_tiles, tile_m, n_lat, n_ff_exp, stream_);
+                d_sorted_tok_, d_sorted_pair_, d_sorted_w_, h_lat_, moe_mid_, y_lat_accum_,
+                T, top_k, max_tiles, tile_m, n_lat, n_ff_exp, g.clamped_relu2_limit, stream_);
         }
     } else {
         if (d.n_gpu > 0) {

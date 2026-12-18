@@ -527,6 +527,28 @@ __device__ void argmax_softmax_f32_stage(
     }
 }
 
+struct u32x8 {
+    uint32_t v[8];
+};
+
+__device__ __forceinline__ u32x8 ld_v8_u32_ef(const void* ptr) {
+    u32x8 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        "ld.global.L1::no_allocate.L2::evict_first.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+        : "=r"(out.v[0]), "=r"(out.v[1]), "=r"(out.v[2]), "=r"(out.v[3]),
+          "=r"(out.v[4]), "=r"(out.v[5]), "=r"(out.v[6]), "=r"(out.v[7])
+        : "l"(ptr));
+#else
+    const uint4* p4 = static_cast<const uint4*>(ptr);
+    const uint4 lo = __ldcs(p4);
+    const uint4 hi = __ldcs(p4 + 1);
+    out.v[0] = lo.x; out.v[1] = lo.y; out.v[2] = lo.z; out.v[3] = lo.w;
+    out.v[4] = hi.x; out.v[5] = hi.y; out.v[6] = hi.z; out.v[7] = hi.w;
+#endif
+    return out;
+}
+
 __device__ __forceinline__ uint4 ld_u4_stream(const uint4* ptr) {
     return __ldcs(ptr);
 }
@@ -551,7 +573,7 @@ __device__ __forceinline__ float dot_bf16x8_u4(uint4 w, uint4 x) {
     return s;
 }
 
-// Vectorized 128-bit BF16 GEMV (TILE_T tokens share each streaming weight load; exact FP32 accumulation).
+// Vectorized 256-bit `v8.u32 L1::no_allocate.L2::evict_first` BF16 GEMV (TILE_T tokens share each weight load; exact FP32 accumulation).
 template <int TILE_T, int WARPS, bool OUT_F32>
 __device__ void bf16_gemv_tiled_stage(
     int tok_base,
@@ -581,30 +603,49 @@ __device__ void bf16_gemv_tiled_stage(
     const int row = row_block * WARPS + warp;
     if (row >= N) return;
 
-    const uint4* w_row = reinterpret_cast<const uint4*>(w_bf16 + static_cast<size_t>(row) * K);
+    const __nv_bfloat16* w_row_bf = w_bf16 + static_cast<size_t>(row) * K;
+    const bool use_v8 = ((K & 15) == 0) && ((reinterpret_cast<uintptr_t>(w_row_bf) & 31u) == 0u);
 
     float acc[TILE_T];
 #pragma unroll
     for (int t = 0; t < TILE_T; ++t) acc[t] = 0.0f;
 
-    int i = lane;
-    for (; i + 32 < n_vec; i += 64) {
-        const uint4 w0 = ld_u4_stream(w_row + i);
-        const uint4 w1 = ld_u4_stream(w_row + i + 32);
+    if (use_v8) {
+        const int n_v8 = K / 16;  // 16 BF16s per 256-bit v8.u32
+        const u32x8* w_row_v8 = reinterpret_cast<const u32x8*>(w_row_bf);
+        for (int i = lane; i < n_v8; i += 32) {
+            const u32x8 wv = ld_v8_u32_ef(w_row_v8 + i);
+            const uint4 w0 = make_uint4(wv.v[0], wv.v[1], wv.v[2], wv.v[3]);
+            const uint4 w1 = make_uint4(wv.v[4], wv.v[5], wv.v[6], wv.v[7]);
 #pragma unroll
-        for (int t = 0; t < TILE_T; ++t) {
-            if (t < valid_t) {
-                const size_t off = static_cast<size_t>(t) * n_vec;
-                acc[t] += dot_bf16x8_u4(w0, sx_u4[off + i]) + dot_bf16x8_u4(w1, sx_u4[off + i + 32]);
+            for (int t = 0; t < TILE_T; ++t) {
+                if (t < valid_t) {
+                    const size_t off = static_cast<size_t>(t) * n_vec + static_cast<size_t>(i) * 2u;
+                    acc[t] += dot_bf16x8_u4(w0, sx_u4[off]) + dot_bf16x8_u4(w1, sx_u4[off + 1]);
+                }
             }
         }
-    }
-    if (i < n_vec) {
-        const uint4 w0 = ld_u4_stream(w_row + i);
+    } else {
+        const uint4* w_row = reinterpret_cast<const uint4*>(w_row_bf);
+        int i = lane;
+        for (; i + 32 < n_vec; i += 64) {
+            const uint4 w0 = ld_u4_stream(w_row + i);
+            const uint4 w1 = ld_u4_stream(w_row + i + 32);
 #pragma unroll
-        for (int t = 0; t < TILE_T; ++t) {
-            if (t < valid_t) {
-                acc[t] += dot_bf16x8_u4(w0, sx_u4[static_cast<size_t>(t) * n_vec + i]);
+            for (int t = 0; t < TILE_T; ++t) {
+                if (t < valid_t) {
+                    const size_t off = static_cast<size_t>(t) * n_vec;
+                    acc[t] += dot_bf16x8_u4(w0, sx_u4[off + i]) + dot_bf16x8_u4(w1, sx_u4[off + i + 32]);
+                }
+            }
+        }
+        if (i < n_vec) {
+            const uint4 w0 = ld_u4_stream(w_row + i);
+#pragma unroll
+            for (int t = 0; t < TILE_T; ++t) {
+                if (t < valid_t) {
+                    acc[t] += dot_bf16x8_u4(w0, sx_u4[static_cast<size_t>(t) * n_vec + i]);
+                }
             }
         }
     }

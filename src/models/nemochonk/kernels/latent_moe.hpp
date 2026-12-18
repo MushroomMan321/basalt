@@ -167,4 +167,30 @@ void launch_mxfp4_grouped_w2_mma(
     int n_ff,
     cudaStream_t stream);
 
+/// Native Blackwell (`sm_120a`/`sm_121a`) grouped MXFP4xMXFP8 Tensor Core W1+W2 pair
+/// (`kind::mxf8f6f4.block_scale.m16n8k32.e2m1.e4m3`) with 256-bit `v8.u32 L1::no_allocate.L2::evict_first`
+/// streaming, fused Clamped-ReLU^2 + MXFP8 W1 epilogue, and software-pipelined prefill.
+/// Reuses existing BF16 `mid_scratch` ([num_tokens * top_k * n_ff * 2] bytes) with zero extra VRAM.
+void launch_mxfp4_grouped_native_pair(
+    const uint8_t* const* layer_expert_table,
+    size_t w2_offset,
+    const int32_t* tile_eid,
+    const int32_t* tile_start,
+    const int32_t* tile_cnt,
+    const int32_t* d_n_tiles,
+    const int32_t* sorted_tok,
+    const int32_t* sorted_pair,
+    const float* sorted_w,
+    const __nv_bfloat16* h_lat,
+    __nv_bfloat16* mid_scratch,
+    float* y_lat_accum,
+    int num_tokens,
+    int top_k,
+    int max_tiles,
+    int tile_m,
+    int n_lat,
+    int n_ff,
+    float clamp_scale,
+    cudaStream_t stream);
+
 }  // namespace basalt::models::nemochonk
