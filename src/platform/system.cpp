@@ -316,4 +316,31 @@ ThreadWaits threads_in_disk_wait() {
 
 #endif
 
+void set_env_default(const char* name, const char* value) {
+    if (!name || !value) return;
+#if defined(_WIN32)
+    char buf[4];
+    size_t req = 0;
+    if (getenv_s(&req, buf, sizeof buf, name) == 0 && req > 0) return;
+    _putenv_s(name, value);
+#else
+    ::setenv(name, value, 0);
+#endif
+}
+
+std::string get_env(const char* name) {
+    if (!name) return {};
+#if defined(_WIN32)
+    size_t req = 0;
+    if (getenv_s(&req, nullptr, 0, name) != 0 || req == 0) return {};
+    std::string out(req, '\0');
+    if (getenv_s(&req, out.data(), req, name) != 0) return {};
+    if (!out.empty() && out.back() == '\0') out.pop_back();
+    return out;
+#else
+    const char* v = std::getenv(name);
+    return v ? std::string(v) : std::string();
+#endif
+}
+
 }  // namespace basalt::platform

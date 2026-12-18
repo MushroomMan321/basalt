@@ -67,11 +67,85 @@ void launch_mxfp8_planar_dequant_to_bf16(
     int K,
     cudaStream_t stream);
 
+/// Quantize BF16 activations [M, K] into E4M3 codes [M, K] and 128x4 swizzled UE8M0 scales for VEC32_UE8M0 cuBLASLt.
+void launch_mxfp8_quant_act_swizzled(
+    const __nv_bfloat16* x_bf16,
+    uint8_t* x_fp8,
+    uint8_t* x_scales_swizzled,
+    int M,
+    int K,
+    cudaStream_t stream);
+
+/// Fused clamped-ReLU^2 + 128x4 swizzled MXFP8 activation quantization directly from BF16 pre-activation [M, K].
+void launch_mxfp8_clamped_relu2_quant_swizzled(
+    const __nv_bfloat16* x_bf16,
+    uint8_t* x_fp8,
+    uint8_t* x_scales_swizzled,
+    int M,
+    int K,
+    float clamp_relu2_scale,
+    cudaStream_t stream);
+
+/// Swizzle planar UE8M0 weight scales [N, K/32] into 128x4 block-scaled layout for VEC32_UE8M0 cuBLASLt.
+void launch_mxfp8_swizzle_scales(
+    const uint8_t* scales_planar,
+    uint8_t* scales_swizzled,
+    int N,
+    int K,
+    cudaStream_t stream);
+
 /// Single-launch fused 1x32 activation quantization + 256-bit planar MXFP8 GEMV for T = 1 decode.
 void launch_mxfp8_planar_fused_t1_bf16(
     const __nv_bfloat16* x_bf16,
     const uint8_t* w_planar,
     __nv_bfloat16* y_bf16,
+    int N,
+    int K,
+    float clamp_relu2_scale,
+    cudaStream_t stream);
+
+/// Single-launch fused 1x32 activation quantization + 256-bit planar MXFP8 GEMV for T = 2..4 wide projections.
+void launch_mxfp8_planar_fused_t4_bf16(
+    const __nv_bfloat16* x_bf16,
+    const uint8_t* w_planar,
+    __nv_bfloat16* y_bf16,
+    int num_tokens,
+    int N,
+    int K,
+    float clamp_relu2_scale,
+    cudaStream_t stream);
+
+/// Single-launch fused FP32 RMSNorm (BF16-rounded) + exact-activation W8A16 256-bit planar MXFP8 GEMV for K = 768, T = 1..4.
+/// When `partial_top_k == 10`, `x_f32` points to `[T * 10, 768]` disjoint W2 partials summed in canonical rank order.
+void launch_mxfp8_planar_fused_rmsnorm_bf16(
+    const float* x_f32,
+    const float* norm_w,
+    const uint8_t* w_planar,
+    __nv_bfloat16* y_bf16,
+    int num_tokens,
+    int N,
+    int K,
+    float eps,
+    cudaStream_t stream,
+    int partial_top_k = 0);
+
+/// Exact-activation (W8A16) 256-bit planar MXFP8 -> FP32 linear for T = 1..32+ (e.g., packed output.weight lm_head):
+/// uses 8-warp GEMV for T = 1..4 and single-pass BF16 Tensor Core MMA for T >= 5.
+void launch_mxfp8_planar_w8a16_f32(
+    const __nv_bfloat16* x_bf16,
+    const uint8_t* w_planar,
+    float* y_f32,
+    int num_tokens,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+/// Exact-activation (W8A16) 256-bit planar MXFP8 -> BF16 GEMV for T = 1..4 (for packed BF16 trunk linears).
+void launch_mxfp8_planar_w8a16_bf16(
+    const __nv_bfloat16* x_bf16,
+    const uint8_t* w_planar,
+    __nv_bfloat16* y_bf16,
+    int num_tokens,
     int N,
     int K,
     float clamp_relu2_scale,

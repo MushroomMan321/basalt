@@ -48,7 +48,13 @@ void launch_dsa_indexer_score(
     int max_seq_len,
     cudaStream_t stream);
 
+inline constexpr int kDsaTopkMaxTokens = 8;
+inline constexpr size_t kDsaTopkScratchBytes =
+    static_cast<size_t>(kDsaTopkMaxTokens) * (2048u + 8u + 8192u) * sizeof(uint32_t) + 256u;
+
 /// Select top-K (`topk <= 2048`) positions per query token from `scores_in` (pads with -1 when `seq_lens[t] < topk`).
+/// When `topk_scratch != nullptr` (zero-initialized buffer of `kDsaTopkScratchBytes`, auto-reset per launch),
+/// `num_tokens <= 8`, and `max_seq_len > 16384`, uses a 2-pass parallel 48-CTA 11-bit radix top-K selector.
 void launch_dsa_indexer_topk(
     const float* scores_in,
     const int32_t* seq_lens,
@@ -56,15 +62,17 @@ void launch_dsa_indexer_topk(
     int num_tokens,
     int max_seq_len,
     int topk,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    void* topk_scratch = nullptr);
 
 inline constexpr int kDsaSplitK = 8;
 inline constexpr int kDsaSplitRowFloats = 258;  // 256 acc + m_max + l_sum
 
 /// Sparse NoPE MQA attention (`16 Q heads / 1 KV head`, `head_dim = 256`, `scale = 1/16`)
 /// reading exclusively from gathered `topk_indices` in the 528B FP8 KV cache.
-/// When `split_scratch != nullptr` (sized `num_tokens * 16 * kDsaSplitK * kDsaSplitRowFloats` floats) and
-/// `topk >= 256`, uses 8-way Split-K FlashDecoding across 128..2048 CTAs for full Blackwell SM saturation.
+/// When `split_scratch != nullptr` (sized `max(num_tokens * kDsaSplitK, 192) * 16 * kDsaSplitRowFloats` floats) and
+/// `topk >= 256`, uses Q-head-shared Split-K FlashDecoding for `T <= 8` (reading each KV row once across all heads)
+/// and 8-way Split-K for larger decode windows.
 void launch_dsa_sparse_mqa_attn(
     const __nv_bfloat16* q_mqa,
     const uint8_t* kv_cache_528,
@@ -73,13 +81,14 @@ void launch_dsa_sparse_mqa_attn(
     int num_tokens,
     int topk,
     cudaStream_t stream,
-    float* split_scratch = nullptr);
+    float* split_scratch = nullptr,
+    int n_heads = 16);
 
-/// Multi-session DSA cache table (up to 4 concurrent sessions, passed by value) for single-launch batched DSA.
+/// Multi-session DSA cache table (up to 16 concurrent sessions, passed by value) for single-launch batched DSA.
 struct DsaBatchCaches {
-    uint8_t* idx_k[4] = {};   // per-session 132B indexer K cache
-    uint8_t* kv[4] = {};      // per-session 528B FP8 KV cache (or BF16 KV ptr for MTP)
-    int32_t row_end[4] = {};  // cumulative token row end for session 0..3
+    uint8_t* idx_k[16] = {};   // per-session 132B indexer K cache
+    uint8_t* kv[16] = {};      // per-session 528B FP8 KV cache (or BF16 KV ptr for MTP)
+    int32_t row_end[16] = {};  // cumulative token row end for session 0..15
     int n_sessions = 1;
 };
 
@@ -124,6 +133,18 @@ void launch_dsa_sparse_mqa_attn_batch(
     int num_tokens,
     int topk,
     cudaStream_t stream,
-    float* split_scratch = nullptr);
+    float* split_scratch = nullptr,
+    int n_heads = 16);
+
+/// Split fused QKV `[T, q_dim + 2 * kv_dim]` (or KV `[T, 2 * kv_dim]` when `q_dim == 0`) into contiguous buffers.
+void launch_dsa_split_qkv_bf16(
+    const __nv_bfloat16* qkv,
+    __nv_bfloat16* q_out,
+    __nv_bfloat16* k_out,
+    __nv_bfloat16* v_out,
+    int num_tokens,
+    int q_dim,
+    int kv_dim,
+    cudaStream_t stream);
 
 }  // namespace basalt::models::nemochonk

@@ -89,6 +89,30 @@ void launch_mxfp4_nongated_w2_indexed(
     int n_ff,
     cudaStream_t stream);
 
+/// Zero-atomicAdd deterministic variant of `launch_mxfp4_nongated_w2_indexed`: writes disjoint
+/// `[num_tokens * top_k, n_lat]` FP32 partial rows (no `cudaMemsetAsync`, no FP32 `atomicAdd`).
+void launch_mxfp4_nongated_w2_indexed_det(
+    const uint8_t* const* layer_expert_table,
+    size_t w2_offset,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const __nv_bfloat16* mid_in,
+    float* partial_pairs,
+    int num_tokens,
+    int top_k,
+    int n_lat,
+    int n_ff,
+    cudaStream_t stream);
+
+/// Canonical ascending rank-order (`k = 0..top_k-1`) FP32 reduction `[num_tokens * top_k, n_lat] -> [num_tokens, n_lat]`.
+void launch_mxfp4_reduce_pairs_det(
+    const float* partial_pairs,
+    float* y_lat_accum,
+    int num_tokens,
+    int top_k,
+    int n_lat,
+    cudaStream_t stream);
+
 /// Latent RMSNorm (`y_lat` [num_tokens, n_lat] FP32 -> BF16 normed for `routed_expert_up_proj`).
 void launch_latent_rmsnorm(
     const float* y_lat_accum,
@@ -99,11 +123,22 @@ void launch_latent_rmsnorm(
     float eps,
     cudaStream_t stream);
 
+/// Fused Latent RMSNorm + direct 128x4 swizzled MXFP8 quant (`n_lat == 768`) for cuBLASLt `ffn_routed_up`.
+void launch_latent_rmsnorm_quant_swz(
+    const float* y_lat_accum,
+    const float* norm_w,
+    uint8_t* q_fp8,
+    uint8_t* scale_swz,
+    int num_tokens,
+    int n_lat,
+    float eps,
+    cudaStream_t stream);
+
 /// Grouped MoE tile sizes along the token/pair axis:
-///  - Decode/verify (`T <= 16`): TILE_M = 16 (`regs=47`, 83.3% occupancy)
-///  - Prefill (`T > 16`): TILE_M = 32 (halves expert weight passes at 1024-token chunks)
+///  - Decode/verify (`T <= kMaxWindowTokens`): TILE_M = 16
+///  - Prefill (`T > kMaxWindowTokens`): TILE_M = 64 for W2 and 1 weight-stationary pass per expert for W1
 inline constexpr int kMoeDecodeTileM = 16;
-inline constexpr int kMoePrefillTileM = 32;
+inline constexpr int kMoePrefillTileM = 64;
 inline constexpr int kMoeGroupTileM = kMoeDecodeTileM;
 
 /// Upper bound on active `(expert, m_tile)` tiles for `num_tokens * top_k` pairs across `num_experts`.
@@ -113,7 +148,8 @@ inline int moe_group_max_tiles(int num_tokens, int top_k, int num_experts, int t
     return pairs < bound ? pairs : bound;
 }
 
-/// Zero-sync GPU expert grouper & tile planner (`T = 2..1024`, `num_experts <= 512`, CUDA-Graph safe).
+/// Zero-sync GPU expert grouper & tile planner (`num_experts <= 512`, CUDA-Graph safe).
+/// When `exp_start` and `exp_cnt` are non-null, also records per-expert `[start, cnt)` spans (`[num_experts]`).
 void launch_latent_moe_group_tiles(
     const int32_t* topk_ids,
     const float* topk_weights,
@@ -128,7 +164,9 @@ void launch_latent_moe_group_tiles(
     int32_t* sorted_tok,
     int32_t* sorted_pair,
     float* sorted_w,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int32_t* exp_start = nullptr,
+    int32_t* exp_cnt = nullptr);
 
 /// Grouped Blackwell Tensor Core (`mma.m16n8k16.f32.f16.f16.f32`) MXFP4 W1 + Clamped-ReLU^2.
 void launch_mxfp4_grouped_w1_mma(
@@ -191,6 +229,11 @@ void launch_mxfp4_grouped_native_pair(
     int n_lat,
     int n_ff,
     float clamp_scale,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const int32_t* exp_start = nullptr,
+    const int32_t* exp_cnt = nullptr,
+    int num_experts = 512,
+    float* partial_pairs_scratch = nullptr,
+    bool run_det_reduce = true);
 
 }  // namespace basalt::models::nemochonk

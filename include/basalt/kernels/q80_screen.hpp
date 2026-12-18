@@ -24,7 +24,7 @@ void q80_screen_top1(const void* screen, const void* head_q8_0, const void* x_q8
                      void* scratch, int32_t* out_id, void* stream, float* out_logit = nullptr,
                      float* out_prob = nullptr);
 
-/// Batched top-1 screening across `batch_n` (`1..4`) Q8_1 activations, reading the 2-bit screen weights ONCE across
+/// Batched top-1 screening across `batch_n` (`1..16`) Q8_1 activations, reading the 2-bit screen weights ONCE across
 /// all `batch_n` rows and running all `batch_n` final rescore blocks in parallel. `scratch` must hold at least
 /// `batch_n * q80_screen_scratch_bytes(n_rows)` bytes.
 void q80_screen_top1_batch(const void* screen, const void* head_q8_0, const void* x_q8_1_batch, int n_in,

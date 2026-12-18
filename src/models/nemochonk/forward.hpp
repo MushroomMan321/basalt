@@ -11,20 +11,22 @@
 #include "models/nemochonk/model.hpp"
 
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 namespace basalt::models::nemochonk {
 
-inline constexpr int kPrefillChunk = 1024;
+inline constexpr int kPrefillChunk = 8192;
 inline constexpr int kOffloadPrefillChunk = 64;
 inline constexpr int kDsaPrefillSubChunk = 64;
-inline constexpr int kGdpRollbackSlots = 4;
+inline constexpr int kGdpRollbackSlots = 8;
 
 class NemoChonkForward {
 public:
@@ -45,6 +47,7 @@ public:
     model::Result init(int64_t max_context);
     void reset();
     void reset_on(NemoChonkForward* target);
+    void sync_gdp_slot0(NemoChonkForward* target) const;
 
     /// Run 40-block trunk over one or more sessions' slices as a single batched weight pass.
     model::Result run_trunk_batch(const std::vector<BatchSlice>& slices, bool compute_logits);
@@ -57,6 +60,9 @@ public:
     /// rolls back all 32 GDP states to slot `kept-1`, updates MTP DSA KV cache in one merged call,
     /// and latches `target->last_trunk_h_` for `draft_begin`/`draft_batch`.
     model::Result commit_window_on(NemoChonkForward* target, int kept);
+
+    /// Batched commit across `n` sessions: reads MTP linear + DSA KV projections ONCE across all sessions.
+    model::Result commit_window_batch(NemoChonkForward* const* targets, const int* kept, int n);
 
     /// Convenience single-session commit on `this->stream_`.
     model::Result commit_window(int kept) { return commit_window_on(this, kept); }
@@ -95,6 +101,7 @@ public:
     int64_t resident_lookups() const { return resident_lookups_; }
     bool last_window_cold() const { return last_window_cold_; }
     double last_window_capture_ms() const { return last_window_capture_ms_; }
+    void set_draft_launch_hook(const std::function<void()>* hook) { draft_launch_hook_ = hook; }
     void set_committed_pos(int64_t pos) {
         committed_pos_ = pos;
         mtp_kv_pos_ = pos > 0 ? pos - 1 : 0;
@@ -103,19 +110,27 @@ public:
 
 private:
     model::Result linear_bf16_or_mxfp8(const DevTensor* w, const __nv_bfloat16* x, __nv_bfloat16* y,
-                                       int T, int N, int K, float clamp_relu2_scale = 0.0f);
+                                       int T, int N, int K, float clamp_relu2_scale = 0.0f,
+                                       bool prequant_x = false,
+                                       const uint8_t* ext_x_fp8 = nullptr,
+                                       const uint8_t* ext_xs_swz = nullptr);
+    model::Result linear_ffn_pair_mxfp8(const DevTensor* w1, const DevTensor* w2,
+                                        const __nv_bfloat16* x, __nv_bfloat16* mid, __nv_bfloat16* y,
+                                        int T, int N_mid, int K, float clamp_relu2_scale,
+                                        bool prequant_x = false);
     model::Result linear_bf16_to_f32(const DevTensor* w, const __nv_bfloat16* x, float* y_f32,
                                      int T, int N, int K);
     model::Result run_dsa_layer_batch(const std::string& prefix, int dsa_idx, bool is_mtp,
                                       const std::vector<BatchSlice>& slices,
                                       const __nv_bfloat16* h_in, __nv_bfloat16* u_out, int T_total,
                                       int override_max_seq = 0,
-                                      const int32_t* dev_slots = nullptr, const int32_t* dev_lens = nullptr);
+                                      const int32_t* dev_slots = nullptr, const int32_t* dev_lens = nullptr,
+                                      bool prequant_h_in = false);
     model::Result emit_trunk_kernels(const std::vector<BatchSlice>& slices, int n_tokens,
                                      bool compute_logits, int seq_bucket);
     model::Result emit_draft_batch_step(const std::vector<BatchSlice>& bs, int B, int step, int seq_bucket);
     model::Result emit_draft_batch_kernels(NemoChonkForward* const* peers, int B, int max_d, int seq_bucket);
-    bool capture_cond_draft_graph(NemoChonkForward* peer, int max_d, int seq_bucket, cudaGraphExec_t& out_exec);
+    bool capture_cond_draft_graph(NemoChonkForward* const* peers, int B, int max_d, int seq_bucket, cudaGraphExec_t& out_exec);
 
     struct MoeDispatch {
         bool launched = false;
@@ -136,14 +151,17 @@ private:
 
     model::Result start_moe_routed(const std::string& prefix, int moe_idx, core::ExpertTier* tier,
                                    const uint8_t* const* d_expert_table,
-                                   const __nv_bfloat16* h_sc, int T, MoeDispatch& d);
+                                   const __nv_bfloat16* h_sc, int T, MoeDispatch& d,
+                                   bool prequant_h_sc = false);
     model::Result finish_moe_routed(const std::string& prefix, const __nv_bfloat16* h_ffn,
                                     __nv_bfloat16* u_routed, __nv_bfloat16* u_shared,
                                     int T, MoeDispatch& d);
     model::Result run_moe_chunked(const std::string& prefix, int moe_idx, core::ExpertTier* tier,
                                   const uint8_t* const* d_expert_table,
                                   const __nv_bfloat16* h_sc, const __nv_bfloat16* h_ffn,
-                                  __nv_bfloat16* u_routed, __nv_bfloat16* u_shared, int T);
+                                  __nv_bfloat16* u_routed, __nv_bfloat16* u_shared, int T,
+                                  bool prequant_h_ffn = false,
+                                  bool prequant_h_sc = false);
     model::Result advance_mtp_kv_target(NemoChonkForward* target, const int32_t* next_tokens,
                                         const __nv_bfloat16* h_prev, int count, int64_t start_mtp_pos);
     model::Result advance_mtp_kv(const int32_t* next_tokens, const __nv_bfloat16* h_prev,
@@ -152,13 +170,39 @@ private:
     }
 
     const NemoChonkModel& model_;
+    core::TpComm* tp_ = nullptr;
     cudaStream_t stream_ = nullptr;
+    cudaStream_t comm_stream_ = nullptr;
+    cudaEvent_t ev_ylat_ready_ = nullptr;
+    cudaEvent_t ev_ylat_done_ = nullptr;
+    cudaEvent_t ev_sh_ready_ = nullptr;
+    cudaEvent_t ev_sh_done_ = nullptr;
     cublasHandle_t cublas_ = nullptr;
+    cublasLtHandle_t cublaslt_ = nullptr;
+    void* cublaslt_ws_ = nullptr;
+    size_t cublaslt_ws_bytes_ = 0;
+
+    struct LtMx8Plan {
+        cublasLtMatmulDesc_t desc = nullptr;
+        cublasLtMatrixLayout_t lA = nullptr;
+        cublasLtMatrixLayout_t lB = nullptr;
+        cublasLtMatrixLayout_t lC = nullptr;
+        cublasLtMatmulAlgo_t algo{};
+        bool valid = false;
+    };
+    std::unordered_map<uint64_t, LtMx8Plan> lt_mx8_plans_;
     int64_t max_context_ = 0;
     bool initialized_ = false;
 
     int n_gdp_ = 0;
     int n_dsa_ = 0;
+    int gdp_heads_local_ = 0;
+    int dsa_heads_local_ = 0;
+    int n_ff_dense_local_ = 0;
+    int n_ff_exp_local_ = 0;
+    int n_vocab_local_ = 0;
+    int vocab_offset_ = 0;
+    int gdp_in_dim_local_ = 0;
     int prefill_cap_ = kOffloadPrefillChunk;
     int moe_cap_ = kMaxWindowTokens;
     int gdp_d_conv_ = 0;
@@ -183,6 +227,14 @@ private:
     std::vector<float*> ssm_snap_;
     std::vector<__nv_bfloat16*> conv_snap_;
     std::vector<__nv_bfloat16*> gdp_conv_w_;
+    const float** d_ssm_snaps_ = nullptr;
+    float** d_ssm_states_ = nullptr;
+    const __nv_bfloat16** d_conv_snaps_ = nullptr;
+    __nv_bfloat16** d_conv_states_ = nullptr;
+    int32_t gdp_active_slot_ = 0;
+    int32_t* d_gdp_active_slot_ = nullptr;
+    bool last_window_used_ring_ = false;
+    bool compact_gpu_ = false;
 
     // 8 trunk DSA paged caches (132B/tok indexer K + 528B/tok FP8 KV)
     std::vector<uint8_t*> dsa_idx_k_cache_;
@@ -199,6 +251,8 @@ private:
     __nv_bfloat16* wide_streams_ = nullptr;   // [kPrefillChunk, 3 * D]
     __nv_bfloat16* h_mixer_ = nullptr;        // [kPrefillChunk, D]
     __nv_bfloat16* h_sc_ = nullptr;           // [kPrefillChunk, D]
+    uint8_t* sc_q_fp8_ = nullptr;             // [kPrefillChunk, D] pre-quantized h_sc E4M3
+    uint8_t* sc_qs_swz_ = nullptr;            // [pad128(kPrefillChunk), D/32] swizzled UE8M0 scales for h_sc
     __nv_bfloat16* h_ffn_ = nullptr;          // [kPrefillChunk, D]
     __nv_bfloat16* u_mixer_ = nullptr;        // [kPrefillChunk, D]
     __nv_bfloat16* u_routed_ = nullptr;       // [kPrefillChunk, D]
@@ -222,8 +276,10 @@ private:
     float* gdp_qk_norm_ = nullptr;            // [kPrefillChunk, 24 * 4 * 128] FP32
     float* gdp_gates_ = nullptr;              // [kPrefillChunk, 24 * 4] FP32
     float* gdp_gated_out_ = nullptr;          // [kPrefillChunk, 24 * 64] FP32
+    void* gdp_wy_scratch_ = nullptr;          // Chunkwise WY Tensor Core GDP prefill scratch
 
     // DSA scratch
+    __nv_bfloat16* dsa_qkv_ = nullptr;        // [kPrefillChunk, dsa_heads_local * head_dim + 2 * head_dim]
     __nv_bfloat16* dsa_q_ = nullptr;          // [kPrefillChunk, 4096]
     __nv_bfloat16* dsa_k_ = nullptr;          // [kPrefillChunk, 256]
     __nv_bfloat16* dsa_v_ = nullptr;          // [kPrefillChunk, 256]
@@ -236,7 +292,8 @@ private:
     float* idx_w_eff_ = nullptr;              // [kPrefillChunk, 4]
     float* idx_scores_ = nullptr;             // [kPrefillChunk, max_context]
     int32_t* idx_topk_ = nullptr;             // [kPrefillChunk, dsa_topk]
-    float* dsa_split_buf_ = nullptr;          // [kPrefillChunk, 16, 8, 258] Split-K FlashDecoding scratch
+    void* idx_topk_scratch_ = nullptr;        // [kDsaTopkScratchBytes] parallel multi-CTA radix top-K scratch
+    float* dsa_split_buf_ = nullptr;          // Split-K FlashDecoding scratch
 
     // Dense FFN & MoE scratch
     __nv_bfloat16* dense_mid_ = nullptr;      // [kPrefillChunk, 12288]
@@ -247,12 +304,15 @@ private:
     __nv_bfloat16* h_lat_ = nullptr;          // [kMaxWindowTokens, 768]
     float* h_lat_f32_ = nullptr;              // [kMaxWindowTokens, 768]
     float* y_lat_accum_ = nullptr;            // [kMaxWindowTokens, 768]
+    float* w2_partial_scratch_ = nullptr;     // [kMaxWindowTokens * top_k, 768] deterministic zero-atomicAdd W2 buffer
     __nv_bfloat16* y_lat_normed_ = nullptr;   // [kMaxWindowTokens, 768]
     __nv_bfloat16* moe_mid_ = nullptr;        // [moe_cap_ * top_k, 4096]
     int32_t* d_tile_eid_ = nullptr;           // [max_tiles] grouped MXFP4 MMA tile planner
     int32_t* d_tile_start_ = nullptr;
     int32_t* d_tile_cnt_ = nullptr;
     int32_t* d_n_tiles_ = nullptr;
+    int32_t* d_exp_start_ = nullptr;          // [n_expert] per-expert sorted spans
+    int32_t* d_exp_cnt_ = nullptr;
     int32_t* d_sorted_tok_ = nullptr;         // [moe_cap_ * top_k]
     int32_t* d_sorted_pair_ = nullptr;
     float* d_sorted_w_ = nullptr;
@@ -271,7 +331,11 @@ private:
     int32_t* mx8_tickets_ = nullptr;          // [4096] zero-initialized ticketed Split-K counters
 
     // Logits, sampling & MTP draft scratch
-    float* d_logits_ = nullptr;               // [kMaxWindowTokens, n_vocab]
+    float* d_logits_ = nullptr;               // [kMaxWindowTokens, n_vocab_local_]
+    mutable float* d_logits_full_ = nullptr;  // lazily allocated [kMaxWindowTokens, n_vocab] for TP full-vocab ops
+    float* d_local_val_ = nullptr;            // [kMaxWindowTokens] TP local argmax values
+    int32_t* d_local_idx_ = nullptr;          // [kMaxWindowTokens] TP local argmax indices
+    float* d_local_z_ = nullptr;              // [kMaxWindowTokens] TP local softmax partition / prob
     float* d_logit_bias_ = nullptr;           // [n_vocab] optional request logit bias
     bool logit_bias_on_ = false;
     int32_t* d_picks_ = nullptr;              // [kMaxWindowTokens]
@@ -304,9 +368,13 @@ private:
     int32_t* h_mtp_lens_ = nullptr;           // [4 * 4]
 
     // Bookkeeping for rollback & MTP synchronization
+    const std::function<void()>* draft_launch_hook_ = nullptr;
     int64_t committed_pos_ = 0;
     int64_t mtp_kv_pos_ = 0;
     bool has_prev_h_ = false;
+    bool last_draft_valid_ = false;
+    int64_t last_draft_pos_ = -1;
+    int32_t last_draft_token_ = -1;
     int last_window_n_ = 0;
     int64_t last_window_pos_ = 0;
     bool last_window_has_snaps_ = false;

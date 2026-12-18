@@ -194,6 +194,20 @@ int Runtime::next_line_within(std::string& out, int ms) {
 }
 
 bool Runtime::halted() {
+    if (o.tp_comm && o.tp_comm->enabled()) {
+        uint8_t flag = 0;
+        if (o.tp_comm->rank() == 0) {
+            if (stop_req.load() || stdin_lost.load()) {
+                flag = 1;
+            } else if (basalt::platform::ram_guard_level() == basalt::platform::RamLevel::Critical) {
+                ram_stop.store(true);
+                flag = 2;
+            }
+        }
+        if (!o.tp_comm->broadcast_bytes(&flag, 1)) return true;
+        if (flag == 2) ram_stop.store(true);
+        return flag != 0;
+    }
     if (stop_req.load() || stdin_lost.load()) return true;
     if (basalt::platform::ram_guard_level() != basalt::platform::RamLevel::Critical) return false;
     ram_stop.store(true);
@@ -246,7 +260,9 @@ int Runtime::init_protocol() {
     in_eof = false;
     // stdin is read on its own thread, so a STOP line reaches a request that is still running (the client went
     // away, or pressed Esc): the flag is checked between prompt chunks and between verify windows.
+    // Under multi-node TP (--tp > 1), only rank 0 reads stdin and broadcasts commands to peer ranks in dispatch().
     reader_stop_.store(false);
+    if (!o.tp_comm || !o.tp_comm->enabled() || o.tp_comm->rank() == 0)
     reader_ = std::thread([&] {
         // read(2) on the descriptor, not std::cin: glibc's exit() flushes every stdio stream and waits for
         // stdin's lock, which getline holds while it waits for input - an engine ending on an error (every

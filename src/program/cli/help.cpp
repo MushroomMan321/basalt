@@ -87,6 +87,7 @@ void usage() {
 
                  "  --dump-routing PATH  write the routed expert ids and weights per layer per position\n"
                  "  --no-capture         run the layers directly instead of replaying graphs\n"
+                 "  --deterministic-parity  pin draft policy (no wall-clock drift) and enable deterministic prefill reductions\n"
                  "  --vision             --serve takes images and videos, encoded in this process (it reads the model\n"
                  "                       file's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\n"
                  "                       for the encoder and give them back refilled\n"

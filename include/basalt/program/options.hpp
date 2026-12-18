@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 
+#include "basalt/core/tp_comm.hpp"
 #include "basalt/kernels/cpu/pool.hpp"
 #include "basalt/model/multi_gpu.hpp"
 #include "basalt/model/rope_flags.hpp"
@@ -101,6 +102,12 @@ struct CommonOptions {
     std::string gpu, gpu_mode, gpu_share;
     basalt::model::GpuCards gpus;      ///< the cards chosen, main first, with their mode and shares (set by cli::select_gpus)
     bool gpu_plan = false;
+    /// Multi-node Tensor Parallelism (--tp <1|2>, --tp-rank <0|1>, --tp-master <host:port>, --tp-backend <auto|nccl|rdma|loopback>).
+    int tp_size = 1;
+    int tp_rank = 0;
+    std::string tp_master;
+    std::string tp_backend = "auto";
+    std::shared_ptr<basalt::core::TpComm> tp_comm;
     std::string arch;                  ///< the --model file's architecture
     std::string ppl_base, ppl_out;     ///< --ppl-base, --ppl-out
     std::string model_name;            ///< the adapter's community-row name, for --gpu-plan
@@ -178,6 +185,9 @@ struct CommonOptions {
     /// the checkpoint goes in front of that turn instead, so it holds the conversation and not the effort text.
     /// -1 = off (the checkpoint at the last <|im_start|>).
     int64_t tail_role_token = -1;
+    /// --deterministic-parity: pin speculative draft policy decisions (no wall-clock cost learning or
+    /// timing-dependent window resizing) and enable deterministic zero-atomic prefill reductions.
+    bool deterministic_parity = false;
     /// A flag on in this start that changes the model's output: the flag as typed and the warning line that says how.
     struct LossyFlag {
         std::string flag, effect;

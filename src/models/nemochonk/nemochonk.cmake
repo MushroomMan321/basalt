@@ -46,6 +46,7 @@ target_link_libraries(model_nemochonk PUBLIC
     core
     ${_gpu_runtime_target}
     CUDA::cublas
+    CUDA::cublasLt
 )
 
 if(BUILD_TESTING)
@@ -58,6 +59,15 @@ if(BUILD_TESTING)
     )
     target_link_libraries(nemochonk_pack_test PRIVATE model_nemochonk model_file platform)
     basalt_cpu_test(NAME nemochonk_pack_test COMMAND nemochonk_pack_test)
+
+    add_executable(nemochonk_tp2_math_test
+        src/models/nemochonk/tp2_math_test.cpp
+    )
+    target_include_directories(nemochonk_tp2_math_test
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(nemochonk_tp2_math_test PRIVATE warnings)
+    basalt_cpu_test(NAME nemochonk_tp2_math_test COMMAND nemochonk_tp2_math_test)
 
     add_executable(nemochonk_cpu_offload_oracle_test
         src/models/nemochonk/cpu_offload_oracle_test.cpp

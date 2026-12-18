@@ -33,7 +33,33 @@ void launch_wide_residual_write_dual_read(
     int num_tokens,
     int hidden_size,
     float eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool skip_stream_store = false);
+
+/// Fused 3-stream wide_residual write + dual read + RMSNorm + direct 128x4 swizzled MXFP8 quant for cuBLASLt.
+/// When `out1 == nullptr`, skips writing BF16 `out1` and emits only E4M3 `q1_fp8` and swizzled `scale1_swz`.
+/// When `q2_fp8 != nullptr && scale2_swz != nullptr` with secondary read active, also emits swizzled MXFP8 for `out2`.
+void launch_wide_residual_write_dual_read_swz(
+    __nv_bfloat16* streams,
+    const __nv_bfloat16* update,
+    const __nv_bfloat16* extra_update,
+    const float* write_logit,
+    const float* retention_logit,
+    float max_forget,
+    const float* read_logit1,
+    const float* norm_w1,
+    __nv_bfloat16* out1,
+    uint8_t* q1_fp8,
+    uint8_t* scale1_swz,
+    const float* read_logit2,
+    const float* norm_w2,
+    __nv_bfloat16* out2,
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream,
+    uint8_t* q2_fp8 = nullptr,
+    uint8_t* scale2_swz = nullptr);
 
 /// Final 3-stream wide_residual readout + RMSNorm before lm_head.
 void launch_wide_residual_readout(

@@ -33,6 +33,7 @@ struct ConversationKv;
 struct Json;
 class LoadPlan;
 class ModelFile;
+class TpComm;
 }
 namespace basalt::program {
 struct CommonOptions;
@@ -117,6 +118,7 @@ struct LoadRequest {
     bool kv_pool = true;              ///< --kv-pool: a model with a KV pool backs every session's cells from it (false: each its own, fixed)
     int diag_rows = 0;                ///< diagnostic: rows of one forward call of a prompt (0: the model's own chunk)
     bool diag_mtp_drafter = false;    ///< diagnostic: a dense pack's MTP layer drafts even where it also has a block drafter
+    std::shared_ptr<core::TpComm> tp; ///< optional Tensor-Parallel communicator (null or world_size==1: single-rank)
 };
 
 struct DecodeRequest {

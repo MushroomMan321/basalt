@@ -16,10 +16,11 @@ NemoChonkSession::NemoChonkSession(const NemoChonkModel& model) : model_(model) 
     for (const BlockSpec& b : g.blocks) {
         if (b.mixer == MixerKind::Gdp) ++n_gdp;
     }
+    const size_t local_gdp_h = static_cast<size_t>(model_.local_gdp_heads());
     const size_t ssm_per_layer =
-        static_cast<size_t>(g.gdp_heads) * static_cast<size_t>(g.gdp_v_dim) * static_cast<size_t>(g.gdp_k_dim) *
+        local_gdp_h * static_cast<size_t>(g.gdp_v_dim) * static_cast<size_t>(g.gdp_k_dim) *
         sizeof(float);
-    const size_t d_conv = static_cast<size_t>(g.gdp_heads) *
+    const size_t d_conv = local_gdp_h *
                           (static_cast<size_t>(g.gdp_k_dim) +
                            static_cast<size_t>(g.gdp_householder) *
                                (static_cast<size_t>(g.gdp_k_dim) + static_cast<size_t>(g.gdp_v_dim)));
@@ -36,7 +37,11 @@ model::Result NemoChonkSession::init_device(int64_t max_context) {
 
 int NemoChonkSession::max_window() const {
     const int d = model_.config().mtp_depth;
-    return d > 0 ? (1 + d) : 1;
+    if (d <= 0) return 1;
+    if (model_.config().suffix_draft > 0) {
+        return kGdpRollbackSlots;
+    }
+    return 1 + d;
 }
 
 bool NemoChonkSession::window_cold() const {
@@ -157,12 +162,16 @@ model::Result NemoChonkSession::decode_kept(ModelSession* const* sessions, const
     if (n <= 0) return {};
     auto* lead = dynamic_cast<NemoChonkSession*>(sessions[0]);
     NemoChonkForward* exec_fwd = (lead && lead->fwd_) ? lead->fwd_.get() : fwd_.get();
+    if (!exec_fwd) return {};
+    std::vector<NemoChonkForward*> targets(static_cast<size_t>(n), nullptr);
     for (int i = 0; i < n; ++i) {
         auto* s = dynamic_cast<NemoChonkSession*>(sessions[i]);
-        if (!s || !s->fwd_) continue;
-        NemoChonkForward* runner = exec_fwd ? exec_fwd : s->fwd_.get();
-        if (model::Result res = runner->commit_window_on(s->fwd_.get(), kept[i]); !res.ok()) return res;
-        s->current_pos_ = s->fwd_->committed_pos();
+        targets[static_cast<size_t>(i)] = (s && s->fwd_) ? s->fwd_.get() : nullptr;
+    }
+    if (model::Result res = exec_fwd->commit_window_batch(targets.data(), kept, n); !res.ok()) return res;
+    for (int i = 0; i < n; ++i) {
+        auto* s = dynamic_cast<NemoChonkSession*>(sessions[i]);
+        if (s && s->fwd_) s->current_pos_ = s->fwd_->committed_pos();
     }
     return {};
 }
@@ -221,6 +230,10 @@ model::Result NemoChonkSession::draft_end(int32_t* ids, float* conf, int max_n, 
     return {};
 }
 
+void NemoChonkSession::set_draft_launch_hook(const std::function<void()>* hook) {
+    if (fwd_) fwd_->set_draft_launch_hook(hook);
+}
+
 model::Result NemoChonkSession::set_logit_bias(const float* bias) {
     if (!fwd_) {
         if (bias == nullptr) return {};
@@ -255,6 +268,8 @@ std::vector<model::ModelSession::CardExperts> NemoChonkSession::experts_by_card(
         for (const core::ExpertTier::CardSlots& cs : t->slots_by_card()) {
             out.push_back({cs.device, cs.slots, cs.bytes});
         }
+    } else if (model_.tp_size() > 1 && model_.tp_expert_slots() > 0) {
+        out.push_back({model_.device(), model_.tp_expert_slots(), static_cast<int64_t>(model_.tp_expert_bytes())});
     }
     return out;
 }
@@ -270,6 +285,7 @@ std::string NemoChonkSession::info_words() const {
     const char* head = model_.config().draft_lm_head == DraftLmHeadMode::Q80Screen ? "q80-screen" : "bf16";
     std::ostringstream os;
     os << "arch=nemochonk"
+       << " " << (model_.tp() ? model_.tp()->summary() : std::string("tp=1"))
        << " mtp_depth=" << model_.config().mtp_depth
        << " mtp_adaptive=" << (model_.config().mtp_adaptive ? 1 : 0)
        << " draft_head=" << head

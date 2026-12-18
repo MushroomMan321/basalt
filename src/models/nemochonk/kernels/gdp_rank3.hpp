@@ -57,6 +57,18 @@ void launch_gdp_rollback(
     int conv_elems,
     cudaStream_t stream);
 
+/// Restore SSM + conv state for all GDP layers in a single kernel launch.
+void launch_gdp_rollback_all(
+    const float* const* d_ssm_snaps,
+    float* const* d_ssm_states,
+    const __nv_bfloat16* const* d_conv_snaps,
+    __nv_bfloat16* const* d_conv_states,
+    int n_layers,
+    int accept_idx,
+    int ssm_elems,
+    int conv_elems,
+    cudaStream_t stream);
+
 /// Fast full-GPU GDP pipeline reading directly from strided `gdp_in_buf` (`[T, in_stride]`):
 ///  1. Causal depthwise conv1d + SiLU (reads directly at stride `in_stride`, zero `cudaMemcpy2DAsync`!)
 ///  2. Parallel per-(head, tok) L2-norm of q/k[0..2] + decay/beta gate prep (FP32)
@@ -68,6 +80,9 @@ void launch_gdp_rollback(
 ///  - `qk_norm_f32`: `[T, n_heads * 4 * 128]` FP32
 ///  - `gates_f32`: `[T, n_heads * 4]` FP32
 ///  - `gated_out_f32`: `[T, n_heads * 64]` FP32
+/// Scratch byte size required for chunkwise WY Tensor Core GDP prefill (`wy_scratch`).
+size_t gdp_wy_scratch_bytes(int max_tokens, int n_heads);
+
 void launch_gdp_rank3_fast(
     const __nv_bfloat16* gdp_in_buf,
     int in_stride,
@@ -89,20 +104,29 @@ void launch_gdp_rank3_fast(
     int n_heads,
     int d_conv,
     float norm_eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    void* wy_scratch = nullptr,
+    uint32_t* out_fp8_u32 = nullptr,
+    uint8_t* out_xs_swz = nullptr,
+    const int32_t* d_active_slot = nullptr,
+    int ssm_ring_stride = 0,
+    int conv_ring_stride = 0,
+    int ring_slots = 0);
 
 struct GdpBatchSlot {
     float* ssm_state;
     float* ssm_snapshots;
     __nv_bfloat16* conv_state;
     __nv_bfloat16* conv_snapshots;
+    int row_off;
+    int n_tok;
 };
 
 struct GdpBatchSlots {
-    GdpBatchSlot s[4];
+    GdpBatchSlot s[16];
 };
 
-/// Batched multi-slot GDP decode/verify (1..4 equal-length slots, Ts <= 4) in 3 single grid-z launches (zero H2D).
+/// Batched multi-slot GDP decode/verify (1..16 slots, each with 1..4 tokens) in 3 single grid-z launches (zero H2D).
 void launch_gdp_rank3_fast_batch(
     const __nv_bfloat16* gdp_in_buf,
     int in_stride,
@@ -112,7 +136,7 @@ void launch_gdp_rank3_fast_batch(
     const float* o_norm_w,
     GdpBatchSlots slots,
     int n_slots,
-    int tokens_per_slot,
+    int total_tokens,
     __nv_bfloat16* qkv_silu,
     float* qk_norm_f32,
     float* gates_f32,

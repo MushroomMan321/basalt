@@ -153,11 +153,37 @@ void Runtime::stats_tick(bool force) {
 }
 
 Flow Runtime::dispatch() {
-    if (batch_on()) {
+    const bool tp_on = (o.tp_comm && o.tp_comm->enabled());
+    const bool tp_follower = tp_on && (o.tp_comm->rank() != 0);
+
+    if (tp_follower) {
+        uint8_t action = 0;  // 0: quit, 1: run batch window, 2: command line
+        if (!o.tp_comm->broadcast_bytes(&action, 1)) return Flow::quit;
+        if (action == 0) return Flow::quit;
+        if (action == 1) {
+            const BusyScope busy_scope("batch window");
+            const BusyClock busy(busy_s, busy_on, busy_from);
+            if (!next_batch_window()) return Flow::error;
+            return Flow::next;
+        }
+        if (!o.tp_comm->broadcast_string(line)) return Flow::quit;
+        uint8_t has_gent = 0;
+        if (!o.tp_comm->broadcast_bytes(&has_gent, 1)) return Flow::quit;
+        if (has_gent) {
+            uint64_t seq = 0, n_ids = 0;
+            if (!o.tp_comm->broadcast_bytes(&seq, sizeof(seq)) ||
+                !o.tp_comm->broadcast_bytes(&n_ids, sizeof(n_ids))) return Flow::quit;
+            std::vector<int32_t> tids(static_cast<size_t>(n_ids));
+            if (n_ids > 0 && !o.tp_comm->broadcast_i32(tids.data(), static_cast<size_t>(n_ids))) return Flow::quit;
+            std::lock_guard<std::mutex> lk(gent_mu);
+            gent_ids[seq] = std::move(tids);
+        }
+    } else if (batch_on()) {
         // another admission is on its way: its lines come before the next round (bounded, should the request go away)
         int hold_r = 0;
         if (admit_hold) hold_r = next_line_within(line, kAdmitHoldMs);
         if (hold_r < 0) {
+            if (tp_on) { uint8_t act = 0; o.tp_comm->broadcast_bytes(&act, 1); }
             if (!drain_split_pipeline()) return Flow::error;
             basalt::log::info("basalt serve", "input pipe closed");
             return Flow::quit;
@@ -170,10 +196,12 @@ Flow Runtime::dispatch() {
         admit_hold = admit_hold && held;
         if (!held && !try_next_line(line)) {
             if (stdin_lost.load()) {
+                if (tp_on) { uint8_t act = 0; o.tp_comm->broadcast_bytes(&act, 1); }
                 if (!drain_split_pipeline()) return Flow::error;
                 basalt::log::info("basalt serve", "input pipe closed");
                 return Flow::quit;
             }
+            if (tp_on) { uint8_t act = 1; o.tp_comm->broadcast_bytes(&act, 1); }
             const BusyScope busy_scope("batch window");
             const BusyClock busy(busy_s, busy_on, busy_from);
             const size_t active = (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
@@ -196,7 +224,11 @@ Flow Runtime::dispatch() {
         std::string pe;
         while (!got && (disk.enabled() || parking)) {
             const int r = next_line_within(line, 1000);
-            if (r < 0) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+            if (r < 0) {
+                if (tp_on) { uint8_t act = 0; o.tp_comm->broadcast_bytes(&act, 1); }
+                basalt::log::info("basalt serve", "input pipe closed");
+                return Flow::quit;
+            }
             got = r == 1;
             while (!got && !(got = try_next_line(line)) && disk.enabled()) {
                 const BusyScope busy_scope("spill to disk");
@@ -210,7 +242,40 @@ Flow Runtime::dispatch() {
             if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
             if (!parking) break;
         }
-        if (!got && !next_line(line)) { basalt::log::info("basalt serve", "input pipe closed"); return Flow::quit; }
+        if (!got && !next_line(line)) {
+            if (tp_on) { uint8_t act = 0; o.tp_comm->broadcast_bytes(&act, 1); }
+            basalt::log::info("basalt serve", "input pipe closed");
+            return Flow::quit;
+        }
+    }
+    if (tp_on && !tp_follower) {
+        uint8_t act = 2;
+        if (!o.tp_comm->broadcast_bytes(&act, 1) || !o.tp_comm->broadcast_string(line)) return Flow::error;
+        uint8_t has_gent = 0;
+        uint64_t seq = 0;
+        std::vector<int32_t> tids;
+        if (const char* at = std::strrchr(line.c_str(), '@')) {
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(at + 1, &end, 10);
+            if (end != at + 1 && *end == '\0') {
+                std::lock_guard<std::mutex> lk(gent_mu);
+                auto it = gent_ids.find(static_cast<uint64_t>(parsed));
+                if (it != gent_ids.end()) {
+                    has_gent = 1;
+                    seq = static_cast<uint64_t>(parsed);
+                    tids = it->second;
+                }
+            }
+        }
+        if (!o.tp_comm->broadcast_bytes(&has_gent, 1)) return Flow::error;
+        if (has_gent) {
+            uint64_t n_ids = static_cast<uint64_t>(tids.size());
+            if (!o.tp_comm->broadcast_bytes(&seq, sizeof(seq)) ||
+                !o.tp_comm->broadcast_bytes(&n_ids, sizeof(n_ids)) ||
+                (n_ids > 0 && !o.tp_comm->broadcast_i32(tids.data(), static_cast<size_t>(n_ids)))) {
+                return Flow::error;
+            }
+        }
     }
     // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot

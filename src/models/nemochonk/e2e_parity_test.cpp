@@ -1,5 +1,6 @@
 // src/models/nemochonk/e2e_parity_test.cpp - Live GPU end-to-end 40-block + MTP depth-3 parity harness
 // against Tier B real-checkpoint oracle (100% VRAM resident & simulated 32 GB RAM-offload modes).
+#include "basalt/core/tp_comm.hpp"
 #include "basalt/model/adapter.hpp"
 #include "basalt/model/flags.hpp"
 #include "models/nemochonk/adapter.hpp"
@@ -76,8 +77,14 @@ int main(int argc, char** argv) {
     bool q80_screen = true;
     bool no_overlap = false;
     bool pack_gdp_mxfp8 = true;
+    bool pack_output_mxfp8 = true;
+    bool pack_bf16_linears_mxfp8 = true;
     int diag_vram = -1;
     int vram_reserve_mib = 2048;
+    int tp_size = 1;
+    int tp_rank = 0;
+    std::string tp_master = "127.0.0.1:29501";
+    std::string tp_backend = "auto";
     std::string pack_path = kPackPath;
     std::string tier_b_dir = kTierBDir;
     std::string save_logits_path;
@@ -106,10 +113,44 @@ int main(int argc, char** argv) {
             pack_gdp_mxfp8 = true;
         } else if (a == "--no-pack-gdp-mxfp8") {
             pack_gdp_mxfp8 = false;
+        } else if (a == "--pack-output-mxfp8") {
+            pack_output_mxfp8 = true;
+        } else if (a == "--no-pack-output-mxfp8") {
+            pack_output_mxfp8 = false;
+        } else if (a == "--pack-bf16-linears-mxfp8") {
+            pack_bf16_linears_mxfp8 = true;
+        } else if (a == "--no-pack-bf16-linears-mxfp8") {
+            pack_bf16_linears_mxfp8 = false;
         } else if (a == "--save-logits" && i + 1 < argc) {
             save_logits_path = argv[++i];
         } else if (a == "--ref-logits" && i + 1 < argc) {
             ref_logits_path = argv[++i];
+        } else if (a == "--tp" && i + 1 < argc) {
+            tp_size = std::atoi(argv[++i]);
+        } else if (a == "--tp-rank" && i + 1 < argc) {
+            tp_rank = std::atoi(argv[++i]);
+        } else if (a == "--tp-master" && i + 1 < argc) {
+            tp_master = argv[++i];
+        } else if (a == "--tp-backend" && i + 1 < argc) {
+            tp_backend = argv[++i];
+        }
+    }
+
+    std::shared_ptr<core::TpComm> tp_comm;
+    if (tp_size > 1) {
+        core::TpConfig tcfg;
+        tcfg.world_size = tp_size;
+        tcfg.rank = tp_rank;
+        tcfg.master = tp_master;
+        if (!core::parse_tp_backend(tp_backend, tcfg.backend)) {
+            std::fprintf(stderr, "FATAL: unknown --tp-backend '%s'\n", tp_backend.c_str());
+            return 2;
+        }
+        std::string terr;
+        tp_comm = core::TpComm::create(tcfg, terr);
+        if (!tp_comm) {
+            std::fprintf(stderr, "TP INIT FAILED: %s\n", terr.c_str());
+            return 1;
         }
     }
 
@@ -123,6 +164,8 @@ int main(int argc, char** argv) {
     opts->vision_mode = VisionMode::Off;
     opts->prefix_cache = true;
     opts->pack_gdp_mxfp8 = pack_gdp_mxfp8;
+    opts->pack_output_mxfp8 = pack_output_mxfp8;
+    opts->pack_bf16_linears_mxfp8 = pack_bf16_linears_mxfp8;
     ad->finish_flags(*opts_base);
 
     model::LoadRequest req;
@@ -137,6 +180,7 @@ int main(int argc, char** argv) {
     req.diag_tier_vram = diag_vram;
     req.gpus.cards.emplace_back();
     req.gpus.cards[0].device = 0;
+    req.tp = tp_comm;
 
     const auto t0 = std::chrono::steady_clock::now();
     model::Started started;

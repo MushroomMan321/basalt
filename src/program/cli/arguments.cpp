@@ -50,6 +50,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--diag-batch-check") o.diag_batch_check = true;
         else if (a == "--diag-gpu-check") o.diag_gpu_check = true;
         else if (a == "--diag-gpu-same") o.diag_gpu_same = true;
+        else if (a == "--deterministic-parity") o.deterministic_parity = true;
         else if (a == "--diag-gpu-trace") o.diag_gpu_trace = next("--diag-gpu-trace");
         else if (a == "--diag-gpu-ref") o.diag_gpu_ref = next("--diag-gpu-ref");
         else if (a == "--image") o.images.push_back(next("--image"));
@@ -111,6 +112,29 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--gpu-mode") o.gpu_mode = next("--gpu-mode");
         else if (a == "--gpu-share") o.gpu_share = next("--gpu-share");
         else if (a == "--gpu-plan") o.gpu_plan = true;
+        else if (a == "--tp") {
+            o.tp_size = std::atoi(next("--tp"));
+            if (o.tp_size != 1 && o.tp_size != 2) {
+                basalt::log::error("basalt", "--tp must be 1 or 2, got %d", o.tp_size);
+                return 2;
+            }
+        }
+        else if (a == "--tp-rank") {
+            o.tp_rank = std::atoi(next("--tp-rank"));
+            if (o.tp_rank < 0 || o.tp_rank > 1) {
+                basalt::log::error("basalt", "--tp-rank must be 0 or 1, got %d", o.tp_rank);
+                return 2;
+            }
+        }
+        else if (a == "--tp-master") o.tp_master = next("--tp-master");
+        else if (a == "--tp-backend") {
+            o.tp_backend = next("--tp-backend");
+            basalt::core::TpBackend tb{};
+            if (!basalt::core::parse_tp_backend(o.tp_backend, tb)) {
+                basalt::log::error("basalt", "--tp-backend expects auto, nccl, rdma, or loopback, got '%s'", o.tp_backend.c_str());
+                return 2;
+            }
+        }
         else if (a == "--diag-gpu-cut") o.diag_gpu_cut = std::atoi(next("--diag-gpu-cut"));
         else if (a == "--ppl-base") o.ppl_base = next("--ppl-base");
         else if (a == "--ppl-out") o.ppl_out = next("--ppl-out");

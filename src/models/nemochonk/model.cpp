@@ -15,9 +15,11 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <thread>
 
 namespace basalt::models::nemochonk {
 namespace {
@@ -36,6 +38,14 @@ NemoChonkModel::NemoChonkModel(NemoChonkOptions cfg) : cfg_(std::move(cfg)) {}
 NemoChonkModel::~NemoChonkModel() {
     tier_.reset();
     draft_tier_.reset();
+    for (uint8_t* p : tp_trunk_slabs_) {
+        if (p) cudaFree(p);
+    }
+    tp_trunk_slabs_.clear();
+    if (tp_mtp_slab_) {
+        cudaFree(tp_mtp_slab_);
+        tp_mtp_slab_ = nullptr;
+    }
     for (auto& [_, t] : dev_) {
         if (t.ptr) cudaFree(t.ptr);
     }
@@ -45,6 +55,12 @@ NemoChonkModel::~NemoChonkModel() {
     if (h_rows_) cudaFreeHost(h_rows_);
     if (h_act_) cudaFreeHost(h_act_);
     if (read_fd_ >= 0) platform::close_fd(read_fd_);
+}
+
+const std::vector<const uint8_t*>& NemoChonkModel::tp_trunk_expert_ptrs(int moe_idx) const {
+    static const std::vector<const uint8_t*> kEmpty;
+    if (moe_idx < 0 || moe_idx >= static_cast<int>(tp_trunk_expert_ptrs_.size())) return kEmpty;
+    return tp_trunk_expert_ptrs_[static_cast<size_t>(moe_idx)];
 }
 
 const DevTensor* NemoChonkModel::tensor(const std::string& name) const {
@@ -174,7 +190,14 @@ bool NemoChonkModel::build_draft_q80_screen(std::string& err) {
     const DevTensor* out_w = tensor("output.weight");
     if (!out_w || !out_w->ptr) return true;
     const int n_in = pack_.geo.n_embd;
-    const int64_t n_vocab = pack_.geo.n_vocab;
+    int64_t n_vocab = static_cast<int64_t>(local_n_vocab());
+    if (tp_size() == 1 && n_vocab > 98304) {
+        int sms = 0;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_) == cudaSuccess && sms > 0 && sms < 96) {
+            n_vocab = 98304;
+        }
+    }
+    draft_head_vocab_ = static_cast<int>(n_vocab);
     if (!kernels::q80_screen_supported(n_in)) {
         basalt::log::warn("nemochonk", "q80-screen unsupported for n_embd=%d; falling back to BF16 draft lm_head", n_in);
         cfg_.draft_lm_head = DraftLmHeadMode::Bf16;
@@ -223,7 +246,18 @@ model::Result NemoChonkModel::plan(const model::LoadRequest& req, core::LoadPlan
     }
     if (cudaGetDevice(&device_) != cudaSuccess) device_ = 0;
 
+    tp_ = req.tp ? req.tp : core::TpComm::single();
+    const int tp_ws = tp_size();
+    const int tp_r = tp_rank();
+
     const Geometry& g = pack_.geo;
+    if (tp_ws > 1) {
+        if ((g.gdp_heads % tp_ws) != 0 || (g.n_heads % tp_ws) != 0 || (g.n_ff_dense % tp_ws) != 0 ||
+            (g.n_ff_exp % tp_ws) != 0 || (g.n_vocab % tp_ws) != 0 || ((g.n_ff_exp / tp_ws) % 128) != 0 ||
+            ((g.n_ff_dense / tp_ws) % 128) != 0) {
+            return {model::Status::Error, "nemochonk: model geometry is not cleanly divisible by --tp " + std::to_string(tp_ws)};
+        }
+    }
     desc_.arch = kArch;
     desc_.n_layers = g.n_blocks;
     desc_.n_embd = g.n_embd;
@@ -241,26 +275,89 @@ model::Result NemoChonkModel::plan(const model::LoadRequest& req, core::LoadPlan
     }
     const int file_id = reads.file_fd(read_fd_);
 
-    // Queue every non-routed trunk + MTP tensor to GPU VRAM via Basalt's LoadPlan.
+    // Queue every non-routed trunk + MTP tensor to GPU VRAM via Basalt's LoadPlan (sharded on load when tp_ws > 1).
     uint64_t dense_bytes = 0;
+    pending_col_slices_.clear();
     for (const auto& [name, tr] : pack_.tensors) {
         if (name.rfind("mtp.", 0) == 0 && cfg_.mtp_depth <= 0) continue;
+        const TensorShardSpec sp = plan_tensor_shard(name, tr.shape, tp_r, tp_ws);
+
         DevTensor dt;
         dt.name = name;
         dt.type = tr.type;
-        dt.bytes = tr.bytes;
         dt.shape = tr.shape;
-        if (cudaMalloc(&dt.ptr, dt.bytes) != cudaSuccess) {
-            return {model::Status::Error, "nemochonk: out of VRAM allocating " + name};
+        uint64_t load_off = tr.offset;
+        uint64_t load_bytes = tr.bytes;
+
+        if (sp.kind == ShardKind::RowSlice) {
+            uint64_t row_bytes = 0, blk_e = 0, blk_b = 0;
+            if (!tensor_row_layout(tr.type, tr.shape[0], row_bytes, blk_e, blk_b)) {
+                return {model::Status::Error, "nemochonk: unsupported row-slice dtype for " + name};
+            }
+            dt.shape[1] = sp.count;
+            load_off = tr.offset + sp.offset * row_bytes;
+            load_bytes = sp.count * row_bytes;
+            dt.bytes = load_bytes;
+            if (cudaMalloc(&dt.ptr, dt.bytes) != cudaSuccess) {
+                return {model::Status::Error, "nemochonk: out of VRAM allocating " + name};
+            }
+            core::LoadItem it;
+            it.file = file_id;
+            it.off = load_off;
+            it.bytes = load_bytes;
+            it.dev = dt.ptr;
+            it.device = device_;
+            it.conv = core::Conv::Copy;
+            reads.add(it);
+        } else if (sp.kind == ShardKind::Vec1DSlice) {
+            uint64_t elem_row = 0, blk_e = 0, blk_b = 0;
+            if (!tensor_row_layout(tr.type, 1, elem_row, blk_e, blk_b)) {
+                return {model::Status::Error, "nemochonk: unsupported 1D-slice dtype for " + name};
+            }
+            dt.shape[0] = sp.count;
+            load_off = tr.offset + sp.offset * blk_b;
+            load_bytes = sp.count * blk_b;
+            dt.bytes = load_bytes;
+            if (cudaMalloc(&dt.ptr, dt.bytes) != cudaSuccess) {
+                return {model::Status::Error, "nemochonk: out of VRAM allocating " + name};
+            }
+            core::LoadItem it;
+            it.file = file_id;
+            it.off = load_off;
+            it.bytes = load_bytes;
+            it.dev = dt.ptr;
+            it.device = device_;
+            it.conv = core::Conv::Copy;
+            reads.add(it);
+        } else if (sp.kind == ShardKind::ColSlice) {
+            uint64_t full_row_b = 0, blk_e = 0, blk_b = 0;
+            if (!tensor_row_layout(tr.type, tr.shape[0], full_row_b, blk_e, blk_b) ||
+                (sp.offset % blk_e) != 0 || (sp.count % blk_e) != 0) {
+                return {model::Status::Error, "nemochonk: unsupported col-slice alignment for " + name};
+            }
+            const uint64_t n_rows = tr.shape[1];
+            const uint64_t shard_col_off = (sp.offset / blk_e) * blk_b;
+            const uint64_t shard_row_b = (sp.count / blk_e) * blk_b;
+            dt.shape[0] = sp.count;
+            dt.bytes = n_rows * shard_row_b;
+            if (cudaMalloc(&dt.ptr, dt.bytes) != cudaSuccess) {
+                return {model::Status::Error, "nemochonk: out of VRAM allocating " + name};
+            }
+            pending_col_slices_.push_back({name, tr.offset, tr.bytes, n_rows, full_row_b, shard_col_off, shard_row_b, dt.ptr});
+        } else {
+            dt.bytes = tr.bytes;
+            if (cudaMalloc(&dt.ptr, dt.bytes) != cudaSuccess) {
+                return {model::Status::Error, "nemochonk: out of VRAM allocating " + name};
+            }
+            core::LoadItem it;
+            it.file = file_id;
+            it.off = tr.offset;
+            it.bytes = tr.bytes;
+            it.dev = dt.ptr;
+            it.device = device_;
+            it.conv = core::Conv::Copy;
+            reads.add(it);
         }
-        core::LoadItem it;
-        it.file = file_id;
-        it.off = tr.offset;
-        it.bytes = tr.bytes;
-        it.dev = dt.ptr;
-        it.device = device_;
-        it.conv = core::Conv::Copy;
-        reads.add(it);
         dense_bytes += dt.bytes;
         dev_.emplace(name, std::move(dt));
     }
@@ -283,9 +380,17 @@ model::Result NemoChonkModel::plan(const model::LoadRequest& req, core::LoadPlan
         }
     }
 
-    // Open 4-tier ExpertTier for trunk MoE (+ optional MTP MoE)
-    if (!open_tiers(req, reads, err)) {
-        return {model::Status::Error, err};
+    // TP=1: open 4-tier ExpertTier unchanged; TP>1: map MoE blocks and load sharded resident MXFP4 slabs in attach().
+    if (tp_ws == 1) {
+        if (!open_tiers(req, reads, err)) {
+            return {model::Status::Error, err};
+        }
+    } else {
+        block_to_moe_idx_.assign(static_cast<size_t>(g.n_blocks), -1);
+        int moe_i = 0;
+        for (int b = 0; b < g.n_blocks; ++b) {
+            if (pack_.has_experts(b)) block_to_moe_idx_[static_cast<size_t>(b)] = moe_i++;
+        }
     }
 
     const char* vis_label = cfg_.vision_mode == VisionMode::Resident ? "resident"
@@ -293,9 +398,10 @@ model::Result NemoChonkModel::plan(const model::LoadRequest& req, core::LoadPlan
                                                                      : "off";
     const char* head_label = cfg_.draft_lm_head == DraftLmHeadMode::Q80Screen ? "q80-screen" : "bf16";
     basalt::log::info("nemochonk",
-                      "planned %d blocks, %zu non-routed tensors (%.2f GiB), mtp_depth=%d adaptive=%d draft_head=%s "
+                      "planned %d blocks (%s), %zu non-routed tensors (%.2f GiB), mtp_depth=%d adaptive=%d draft_head=%s "
                       "shortcut_overlap=%d vision=%s prefix_cache=%d",
-                      g.n_blocks, dev_.size(), static_cast<double>(dense_bytes) / (1024.0 * 1024.0 * 1024.0),
+                      g.n_blocks, tp_->summary().c_str(), dev_.size(),
+                      static_cast<double>(dense_bytes) / (1024.0 * 1024.0 * 1024.0),
                       cfg_.mtp_depth, cfg_.mtp_adaptive ? 1 : 0, head_label,
                       cfg_.shortcut_moe_overlap ? 1 : 0, vis_label, cfg_.prefix_cache ? 1 : 0);
     return {};
@@ -411,14 +517,278 @@ bool NemoChonkModel::repack_mxfp8_planar(std::string& err) {
     return true;
 }
 
+bool NemoChonkModel::fuse_dsa_qkv(std::string& err) {
+    (void) err;
+    auto concat_planar = [&](const std::vector<const DevTensor*>& parts, const std::string& out_name) -> bool {
+        if (parts.empty()) return false;
+        const int K = static_cast<int>(parts[0]->shape[0]);
+        if ((K % 128) != 0) return false;
+        uint64_t total_n = 0;
+        for (const DevTensor* p : parts) {
+            if (!p || !p->ptr || p->type != 46 || p->shape.size() < 2 || static_cast<int>(p->shape[0]) != K) return false;
+            total_n += p->shape[1];
+        }
+        const uint64_t codes_bytes = total_n * static_cast<uint64_t>(K);
+        const uint64_t scales_bytes = total_n * static_cast<uint64_t>(K / 32);
+        const uint64_t total_bytes = codes_bytes + scales_bytes;
+        void* dst = nullptr;
+        if (cudaMalloc(&dst, total_bytes) != cudaSuccess) return false;
+
+        uint64_t c_off = 0;
+        uint64_t s_off = codes_bytes;
+        for (const DevTensor* p : parts) {
+            const uint64_t n = p->shape[1];
+            const uint64_t cb = n * static_cast<uint64_t>(K);
+            const uint64_t sb = n * static_cast<uint64_t>(K / 32);
+            cudaMemcpy(static_cast<uint8_t*>(dst) + c_off, p->ptr, cb, cudaMemcpyDeviceToDevice);
+            cudaMemcpy(static_cast<uint8_t*>(dst) + s_off, static_cast<const uint8_t*>(p->ptr) + cb, sb, cudaMemcpyDeviceToDevice);
+            c_off += cb;
+            s_off += sb;
+        }
+        DevTensor dt;
+        dt.name = out_name;
+        dt.type = 46;
+        dt.shape = {static_cast<uint64_t>(K), total_n};
+        dt.bytes = total_bytes;
+        dt.ptr = dst;
+        dev_.emplace(out_name, std::move(dt));
+        return true;
+    };
+
+    auto fuse_prefix = [&](const std::string& pfx, bool also_kv) -> bool {
+        const DevTensor* q = tensor(pfx + "attn_q.weight");
+        const DevTensor* k = tensor(pfx + "attn_k.weight");
+        const DevTensor* v = tensor(pfx + "attn_v.weight");
+        if (!q || !k || !v) return false;
+        if (!concat_planar({q, k, v}, pfx + "attn_qkv.weight")) return false;
+        if (also_kv) {
+            concat_planar({k, v}, pfx + "attn_kv.weight");
+        }
+        for (const char* suf : {"attn_q.weight", "attn_k.weight", "attn_v.weight"}) {
+            auto it = dev_.find(pfx + suf);
+            if (it != dev_.end()) {
+                if (it->second.ptr) cudaFree(it->second.ptr);
+                dev_.erase(it);
+            }
+        }
+        return true;
+    };
+
+    int fused = 0;
+    const Geometry& g = pack_.geo;
+    for (int b = 0; b < g.n_blocks; ++b) {
+        if (g.blocks[static_cast<size_t>(b)].mixer != MixerKind::Dsa) continue;
+        if (fuse_prefix("blk." + std::to_string(b) + ".", /*also_kv=*/false)) ++fused;
+    }
+    if (g.has_mtp && cfg_.mtp_depth > 0) {
+        if (fuse_prefix("mtp.0.", /*also_kv=*/true)) ++fused;
+    }
+    if (fused > 0) {
+        cudaDeviceSynchronize();
+        basalt::log::info("nemochonk", "fused attn_q/k/v -> planar MXFP8 attn_qkv across %d DSA layers", fused);
+    }
+    return true;
+}
+
+bool NemoChonkModel::pack_output_and_bf16_planar(std::string& err) {
+    (void) err;
+    auto pack_one = [&](const std::string& name, uint64_t* packed_bytes_out = nullptr) -> bool {
+        auto it = dev_.find(name);
+        if (it == dev_.end() || !it->second.ptr || it->second.type != 30 || it->second.shape.size() < 2) return false;
+        const int K = static_cast<int>(it->second.shape[0]);
+        const int N = static_cast<int>(it->second.shape[1]);
+        if ((K % 128) != 0) return false;
+        const uint64_t mx8_bytes = static_cast<uint64_t>(N) * static_cast<uint64_t>(K / 128) * 132ull;
+        void* mx8_ptr = nullptr;
+        if (cudaMalloc(&mx8_ptr, mx8_bytes) != cudaSuccess) return false;
+        launch_bf16_to_mxfp8_planar_pack(
+            static_cast<const __nv_bfloat16*>(it->second.ptr),
+            static_cast<uint8_t*>(mx8_ptr), N, K, nullptr);
+        cudaDeviceSynchronize();
+        cudaFree(it->second.ptr);
+        it->second.ptr = mx8_ptr;
+        it->second.type = 46;
+        it->second.bytes = mx8_bytes;
+        if (packed_bytes_out) *packed_bytes_out = mx8_bytes;
+        return true;
+    };
+
+    if (cfg_.pack_output_mxfp8) {
+        uint64_t out_bytes = 0;
+        if (pack_one("output.weight", &out_bytes)) {
+            basalt::log::info("nemochonk", "packed output.weight BF16 -> planar MXFP8 (%.2f GB, exact W8A16 decode)",
+                              static_cast<double>(out_bytes) / 1e9);
+        }
+    }
+    if (cfg_.pack_bf16_linears_mxfp8) {
+        int packed = 0;
+        const Geometry& g = pack_.geo;
+        for (int b = 0; b < g.n_blocks; ++b) {
+            const std::string pfx = "blk." + std::to_string(b) + ".";
+            if (g.blocks[static_cast<size_t>(b)].mixer == MixerKind::Gdp) {
+                if (pack_one(pfx + "gdp_o.weight")) ++packed;
+            }
+            if (g.blocks[static_cast<size_t>(b)].ffn == FfnKind::Moe) {
+                if (pack_one(pfx + "ffn_routed_down.weight")) ++packed;
+                if (pack_one(pfx + "ffn_routed_up.weight")) ++packed;
+            }
+        }
+        if (g.has_mtp) {
+            if (pack_one("mtp.linear.weight")) ++packed;
+            if (pack_one("mtp.0.ffn_routed_down.weight")) ++packed;
+            if (pack_one("mtp.0.ffn_routed_up.weight")) ++packed;
+        }
+        if (packed > 0) {
+            basalt::log::info("nemochonk", "packed %d BF16 trunk linears (gdp_o/routed_down/up) -> planar MXFP8", packed);
+        }
+    }
+    return true;
+}
+
+bool NemoChonkModel::load_col_sliced_tensors(std::string& err) {
+    if (pending_col_slices_.empty()) return true;
+    uint64_t max_full = 0, max_shard = 0;
+    for (const auto& p : pending_col_slices_) {
+        max_full = std::max(max_full, p.full_bytes);
+        max_shard = std::max(max_shard, p.n_rows * p.shard_row_bytes);
+    }
+    std::vector<uint8_t> raw(static_cast<size_t>(max_full));
+    std::vector<uint8_t> sliced(static_cast<size_t>(max_shard));
+
+    for (const auto& p : pending_col_slices_) {
+        if (!platform::pread_all(read_fd_, raw.data(), static_cast<size_t>(p.full_bytes), p.file_off)) {
+            err = "nemochonk: failed reading col-sliced tensor " + p.name;
+            return false;
+        }
+        for (uint64_t r = 0; r < p.n_rows; ++r) {
+            std::memcpy(sliced.data() + r * p.shard_row_bytes,
+                        raw.data() + r * p.full_row_bytes + p.shard_col_byte_off,
+                        static_cast<size_t>(p.shard_row_bytes));
+        }
+        const size_t shard_bytes = static_cast<size_t>(p.n_rows * p.shard_row_bytes);
+        if (cudaMemcpy(p.dev_ptr, sliced.data(), shard_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "nemochonk: H2D failed for col-sliced tensor " + p.name;
+            return false;
+        }
+    }
+    basalt::log::info("nemochonk", "loaded & col-sliced %zu row-parallel tensors for TP rank %d/%d",
+                      pending_col_slices_.size(), tp_rank(), tp_size());
+    pending_col_slices_.clear();
+    return true;
+}
+
+bool NemoChonkModel::load_tp_experts(std::string& err) {
+    if (tp_size() <= 1) return true;
+    const Geometry& g = pack_.geo;
+    const ExpertShardSpec es = plan_expert_shard(g.n_latent, g.n_ff_exp, tp_rank(), tp_size());
+
+    auto load_one_layer = [&](uint64_t section_off, const ExpertLayerInfo& ei,
+                              uint8_t*& out_slab, std::vector<const uint8_t*>& out_ptrs) -> bool {
+        const size_t n_exp = static_cast<size_t>(g.n_expert);
+        const size_t slab_bytes = n_exp * static_cast<size_t>(es.blob_bytes);
+        if (cudaMalloc(&out_slab, slab_bytes) != cudaSuccess) {
+            err = "nemochonk: out of VRAM allocating TP-sharded expert slab";
+            return false;
+        }
+        out_ptrs.resize(n_exp);
+        for (size_t e = 0; e < n_exp; ++e) {
+            out_ptrs[e] = out_slab + e * static_cast<size_t>(es.blob_bytes);
+        }
+
+        // Parallel host pread + intra-expert W1/W2 slice into pinned staging -> H2D
+        std::vector<uint8_t> host_slab(slab_bytes);
+        const int n_threads = std::min(8, g.n_expert);
+        std::atomic<int> next_e{0};
+        std::atomic<bool> failed{false};
+        std::vector<std::thread> workers;
+        workers.reserve(static_cast<size_t>(n_threads));
+        for (int t = 0; t < n_threads; ++t) {
+            workers.emplace_back([&] {
+                std::vector<uint8_t> w2_raw(static_cast<size_t>(g.n_latent) * static_cast<size_t>(es.w2_full_row));
+                for (;;) {
+                    const int e = next_e.fetch_add(1);
+                    if (e >= g.n_expert || failed.load()) break;
+                    const uint64_t blob_off = section_off + ei.offset + static_cast<uint64_t>(e) * ei.blob_bytes;
+                    uint8_t* dst = host_slab.data() + static_cast<size_t>(e) * static_cast<size_t>(es.blob_bytes);
+                    // 1. Contiguous W1 row slice [n_ff_local, n_latent]
+                    if (!platform::pread_all(read_fd_, dst, static_cast<size_t>(es.w1_bytes), blob_off + es.w1_src_off)) {
+                        failed.store(true);
+                        break;
+                    }
+                    // 2. W2 col slice [n_latent, n_ff_local]
+                    if (!platform::pread_all(read_fd_, w2_raw.data(), w2_raw.size(), blob_off + es.w2_src_base)) {
+                        failed.store(true);
+                        break;
+                    }
+                    uint8_t* w2_dst = dst + es.w1_bytes;
+                    for (int r = 0; r < g.n_latent; ++r) {
+                        std::memcpy(w2_dst + static_cast<size_t>(r) * static_cast<size_t>(es.w2_row_bytes),
+                                    w2_raw.data() + static_cast<size_t>(r) * static_cast<size_t>(es.w2_full_row) + es.w2_row_off,
+                                    static_cast<size_t>(es.w2_row_bytes));
+                    }
+                }
+            });
+        }
+        for (auto& th : workers) th.join();
+        if (failed.load()) {
+            err = "nemochonk: failed reading TP-sharded expert layer from pack";
+            return false;
+        }
+        if (cudaMemcpy(out_slab, host_slab.data(), slab_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "nemochonk: H2D failed for TP-sharded expert slab";
+            return false;
+        }
+        tp_expert_total_bytes_ += static_cast<uint64_t>(slab_bytes);
+        tp_expert_total_slots_ += static_cast<int64_t>(g.n_expert);
+        return true;
+    };
+
+    tp_trunk_slabs_.clear();
+    tp_trunk_expert_ptrs_.clear();
+    tp_expert_total_bytes_ = 0;
+    tp_expert_total_slots_ = 0;
+
+    for (int b = 0; b < g.n_blocks; ++b) {
+        if (!pack_.has_experts(b)) continue;
+        uint8_t* slab = nullptr;
+        std::vector<const uint8_t*> ptrs;
+        if (!load_one_layer(pack_.experts_range.offset, pack_.experts[static_cast<size_t>(b)], slab, ptrs)) {
+            if (slab) cudaFree(slab);
+            return false;
+        }
+        tp_trunk_slabs_.push_back(slab);
+        tp_trunk_expert_ptrs_.push_back(std::move(ptrs));
+    }
+
+    if (g.has_mtp && cfg_.mtp_depth > 0 && pack_.mtp_experts.blob_bytes > 0) {
+        if (!load_one_layer(pack_.mtp_experts_range.offset, pack_.mtp_experts, tp_mtp_slab_, tp_mtp_expert_ptrs_)) {
+            return false;
+        }
+    }
+
+    basalt::log::info("nemochonk", "loaded %zu trunk + %d MTP intra-expert TP=%d MXFP4 slabs (n_ff_exp=%d, %.2f GiB VRAM)",
+                      tp_trunk_slabs_.size(), tp_mtp_slab_ ? 1 : 0, tp_size(), es.n_ff_local,
+                      static_cast<double>(tp_expert_total_bytes_) / (1024.0 * 1024.0 * 1024.0));
+    return true;
+}
+
 model::Result NemoChonkModel::attach(const model::LoadRequest& req,
                                      std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
-    if (tier_ && !tier_->attach(err)) {
-        return {model::Status::Error, "nemochonk: trunk tier attach: " + err};
-    }
-    if (draft_tier_ && !draft_tier_->attach(err)) {
-        return {model::Status::Error, "nemochonk: mtp tier attach: " + err};
+    if (tp_size() == 1) {
+        if (tier_ && !tier_->attach(err)) {
+            return {model::Status::Error, "nemochonk: trunk tier attach: " + err};
+        }
+        if (draft_tier_ && !draft_tier_->attach(err)) {
+            return {model::Status::Error, "nemochonk: mtp tier attach: " + err};
+        }
+    } else {
+        if (!load_col_sliced_tensors(err)) {
+            return {model::Status::Error, err};
+        }
+        if (!load_tp_experts(err)) {
+            return {model::Status::Error, err};
+        }
     }
     if (!build_draft_q80_screen(err)) {
         return {model::Status::Error, err};
@@ -427,6 +797,12 @@ model::Result NemoChonkModel::attach(const model::LoadRequest& req,
         return {model::Status::Error, err};
     }
     if (!repack_mxfp8_planar(err)) {
+        return {model::Status::Error, err};
+    }
+    if (!fuse_dsa_qkv(err)) {
+        return {model::Status::Error, err};
+    }
+    if (!pack_output_and_bf16_planar(err)) {
         return {model::Status::Error, err};
     }
 

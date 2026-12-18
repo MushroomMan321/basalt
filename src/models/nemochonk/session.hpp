@@ -35,6 +35,7 @@ public:
     model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos,
                               const int* n, int count) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+    void set_draft_launch_hook(const std::function<void()>* hook) override;
     model::Result set_logit_bias(const float* bias) override;
     bool slot_logit_bias() const override { return true; }
     model::Result copy_logits(int row, float* out) override;

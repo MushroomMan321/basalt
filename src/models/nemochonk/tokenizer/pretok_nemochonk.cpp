@@ -25,6 +25,7 @@ using program::tokenizer::kWhitespace;
 }  // namespace
 
 void pretok_nemochonk(const char* text, size_t size, std::vector<size_t>& ends) {
+    ends.clear();
     if (size == 0) return;
     const auto* s = reinterpret_cast<const uint8_t*>(text);
     const uint16_t* tbl = cpt_flag_table();

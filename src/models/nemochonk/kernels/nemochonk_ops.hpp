@@ -30,11 +30,62 @@ void launch_layernorm_bf16(
     float eps,
     cudaStream_t stream);
 
+/// Fused LayerNorm with bias + direct 128x4 swizzled MXFP8 quant (`hidden_size == 3072`) for cuBLASLt `idx_wq_b`.
+void launch_layernorm_quant_swz(
+    const __nv_bfloat16* x_in,
+    const float* weight,
+    const float* bias,
+    uint8_t* q_fp8,
+    uint8_t* scale_swz,
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream);
+
 /// Standard RMSNorm (eps=1e-5) for single-stream MTP (`mtp_layers.0`).
 void launch_rmsnorm_bf16(
     const __nv_bfloat16* x_in,
     const float* weight,
     __nv_bfloat16* y_out,
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream);
+
+/// Fused dual-weight RMSNorm on the same BF16 input (eliminates 2nd pass in MTP draft).
+void launch_dual_rmsnorm_bf16(
+    const __nv_bfloat16* x_in,
+    const float* weight1,
+    __nv_bfloat16* y_out1,
+    const float* weight2,
+    __nv_bfloat16* y_out2,
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream);
+
+/// Fused residual BF16 add + RMSNorm: res = bf16(a + b), y_norm = RMSNorm(res; weight).
+void launch_bf16_add_rmsnorm(
+    const __nv_bfloat16* a,
+    const __nv_bfloat16* b,
+    __nv_bfloat16* res_out,
+    const float* weight,
+    __nv_bfloat16* norm_out,
+    int num_tokens,
+    int hidden_size,
+    float eps,
+    cudaStream_t stream);
+
+/// Fused 3-way residual BF16 add + RMSNorm (+ optional FP32 normed copy for q8_1 quant):
+///   res_out = bf16(base + bf16(u1 + u2)), norm_bf16 = RMSNorm(res_out; w), norm_f32 (optional) = f32(norm_bf16).
+void launch_bf16_add3_rmsnorm(
+    const __nv_bfloat16* base,
+    const __nv_bfloat16* u1,
+    const __nv_bfloat16* u2,
+    __nv_bfloat16* res_out,
+    const float* weight,
+    __nv_bfloat16* norm_bf16,
+    float* norm_f32,
     int num_tokens,
     int hidden_size,
     float eps,
@@ -106,12 +157,13 @@ void launch_dsa_sparse_mqa_attn_bf16(
     int num_tokens,
     int topk,
     cudaStream_t stream,
-    float* split_scratch = nullptr);
+    float* split_scratch = nullptr,
+    int n_heads = 16);
 
-/// Multi-session BF16 KV table for batched MTP.0 DSA (up to 4 concurrent sessions).
+/// Multi-session BF16 KV table for batched MTP.0 DSA (up to 16 concurrent sessions).
 struct MtpKvBatchCaches {
-    __nv_bfloat16* kv[4] = {};
-    int32_t row_end[4] = {};
+    __nv_bfloat16* kv[16] = {};
+    int32_t row_end[16] = {};
     int n_sessions = 1;
 };
 
@@ -131,17 +183,23 @@ void launch_dsa_sparse_mqa_attn_bf16_batch(
     int num_tokens,
     int topk,
     cudaStream_t stream,
-    float* split_scratch = nullptr);
+    float* split_scratch = nullptr,
+    int n_heads = 16);
 
-/// Blackwell CUDA Graph Conditional IF controller for B=1 MTP drafting: evaluates `prod_{i=0..step} conf[i] >= thresh`,
-/// sets `h_next` (1 = continue drafting, 0 = skip remaining steps), and marks skipped steps `step+1..max_d-1` as `-1.0f`.
+/// CUDA Graph Conditional IF controller for MTP drafting (1..16 slots): evaluates per-slot cumulative
+/// `prod_{i=0..step} conf[i*B + slot] >= thresh`, masks stopped slots' future conf to `-1.0f` and future
+/// KV slots to `-1`, and sets `h_next` (1 = at least one slot continues, 0 = skip remaining steps).
+/// When `step == 0 && drop0_thresh > 0.0f`, also masks step 0 (`conf[0*B + slot] = -1.0f`) if below `drop0_thresh`.
 bool launch_mtp_draft_cond(
     float* conf,
+    int32_t* mtp_slots,
+    int batch_size,
     int step,
     int max_d,
     float thresh,
     unsigned long long h_next,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float drop0_thresh = 0.0f);
 
 /// FP32 argmax over [num_tokens, vocab_size] logits -> `out_ids[num_tokens]`.
 void launch_argmax_f32(
@@ -156,6 +214,26 @@ void launch_argmax_softmax_f32(
     const float* logits,
     int32_t* out_ids,
     float* out_probs,
+    int num_tokens,
+    int vocab_size,
+    cudaStream_t stream);
+
+/// Local-shard FP32 argmax returning `(max_val, argmax_idx + vocab_offset)` for cross-rank TP argmax reduction.
+void launch_argmax_val_idx_f32(
+    const float* logits,
+    float* out_vals,
+    int32_t* out_ids,
+    int num_tokens,
+    int vocab_size,
+    int vocab_offset,
+    cudaStream_t stream);
+
+/// Local-shard FP32 argmax + unnormalized partition sum `Z = sum exp(x - max_val)` for exact cross-rank TP softmax.
+void launch_argmax_softmax_partial_f32(
+    const float* logits,
+    float* out_vals,
+    int32_t* out_ids,
+    float* out_z,
     int num_tokens,
     int vocab_size,
     cudaStream_t stream);
@@ -175,6 +253,16 @@ void launch_bf16_gemv_bf16(
 /// Vectorized 128-bit BF16->FP32 GEMV for `output.weight` and router (`T = 1..4`):
 ///   Y_f32[T, N] = X_bf16[T, K] @ W_bf16[N, K]^T   (FP32 accumulation).
 void launch_bf16_gemv_f32(
+    const __nv_bfloat16* x_bf16,
+    const __nv_bfloat16* w_bf16,
+    float* y_f32,
+    int num_tokens,
+    int N,
+    int K,
+    cudaStream_t stream);
+
+/// Tensor Core (`mma.m16n8k16.f32.bf16.bf16.f32`) streaming BF16->FP32 linear for large-N decode batches (`T = 5..32`).
+void launch_bf16_mma_f32(
     const __nv_bfloat16* x_bf16,
     const __nv_bfloat16* w_bf16,
     float* y_f32,

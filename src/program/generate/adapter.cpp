@@ -413,6 +413,16 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         if (g_diag_logits == nullptr) return fatal_start_error("cannot open --diag-logits " + o.diag_logits);
     }
     try {
+        if (o.tp_size > 1 && !o.tp_comm) {
+            basalt::core::TpConfig tcfg;
+            tcfg.world_size = o.tp_size;
+            tcfg.rank = o.tp_rank;
+            tcfg.master = o.tp_master;
+            basalt::core::parse_tp_backend(o.tp_backend, tcfg.backend);
+            std::string terr;
+            o.tp_comm = basalt::core::TpComm::create(tcfg, terr);
+            if (!o.tp_comm) return fatal_start_error(terr);
+        }
         const basalt::GgufFile model_gguf(o.native_shards.front());
         std::string err = adapter->validate(model_gguf);
         if (!err.empty()) return fatal_start_error(err);
@@ -466,6 +476,7 @@ int run_session_model(basalt::program::CommonOptions& o, const basalt::model::Mo
         lreq.kv_resident = o.kv_resident;
         lreq.kv_pool = o.kv_pool;
         lreq.diag_rows = o.diag_rows;
+        lreq.tp = o.tp_comm;
         const basalt::model::Result r = adapter->start(lreq, started);
         if (!r.ok() || started.sessions.empty()) return fatal_start_error(r.message);
         if (o.gpus.cards.size() > 1) {   // the start line after the load: each card's part as the model reports it

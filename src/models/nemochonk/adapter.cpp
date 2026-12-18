@@ -29,7 +29,7 @@ public:
 
     const char* model_name(const core::Json&) const override { return "NemoChonk-Nano-95B-A7B-Preview"; }
 
-    int max_slots() const override { return 4; }
+    int max_slots() const override { return kMaxBatchSlots; }
 
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "nemochonk"}; }
 
@@ -125,6 +125,22 @@ public:
         }
         if (a == "--no-pack-gdp-mxfp8") {
             o->pack_gdp_mxfp8 = false;
+            return true;
+        }
+        if (a == "--pack-output-mxfp8") {
+            o->pack_output_mxfp8 = true;
+            return true;
+        }
+        if (a == "--no-pack-output-mxfp8") {
+            o->pack_output_mxfp8 = false;
+            return true;
+        }
+        if (a == "--pack-bf16-linears-mxfp8") {
+            o->pack_bf16_linears_mxfp8 = true;
+            return true;
+        }
+        if (a == "--no-pack-bf16-linears-mxfp8") {
+            o->pack_bf16_linears_mxfp8 = false;
             return true;
         }
         if (a == "--vision") {

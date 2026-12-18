@@ -10,6 +10,7 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 #include <cmath>
 #include <cstdint>
@@ -109,6 +110,96 @@ __device__ void latent_moe_router_topk_stage(
     __shared__ float s_chosen_score[kMaxTopK];
 
     const float* row = logits + static_cast<size_t>(tok) * num_experts;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    // Single-barrier 2-stage top-10 selection for 512 experts: each warp extracts its local top-10 via shuffles,
+    // followed by one block barrier and a single warp-0 merge over the 80 surviving candidates.
+    if (num_experts == 512 && top_k == 10) {
+        __shared__ int32_t s_cand_idx[80];
+        const int e0 = tid;
+        const int e1 = tid + 256;
+        const float s0 = sigmoid_f(row[e0]);
+        const float s1 = sigmoid_f(row[e1]);
+        float k0 = s0 + ((router_biases != nullptr) ? router_biases[e0] : 0.0f);
+        float k1 = s1 + ((router_biases != nullptr) ? router_biases[e1] : 0.0f);
+
+        for (int k = 0; k < 10; ++k) {
+            const bool p0 = (k0 >= k1);
+            float bv = p0 ? k0 : k1;
+            int32_t bi = p0 ? e0 : e1;
+            float bs = p0 ? s0 : s1;
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+                const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+                const float os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                    bs = os;
+                }
+            }
+            if (bi == e0) k0 = -INFINITY;
+            else if (bi == e1) k1 = -INFINITY;
+            if (lane == 0) {
+                const int slot = warp * 10 + k;
+                s_keys[slot] = bv;
+                s_scores[slot] = bs;
+                s_cand_idx[slot] = bi;
+            }
+        }
+        __syncthreads();
+
+        if (warp == 0) {
+            float c0k = s_keys[lane];
+            int32_t c0i = s_cand_idx[lane];
+            float c0s = s_scores[lane];
+            float c1k = s_keys[lane + 32];
+            int32_t c1i = s_cand_idx[lane + 32];
+            float c1s = s_scores[lane + 32];
+            float c2k = (lane < 16) ? s_keys[lane + 64] : -INFINITY;
+            int32_t c2i = (lane < 16) ? s_cand_idx[lane + 64] : 512;
+            float c2s = (lane < 16) ? s_scores[lane + 64] : 0.0f;
+
+            float sum = 0.0f;
+            int32_t out_i = 0;
+            float out_s = 0.0f;
+            for (int k = 0; k < 10; ++k) {
+                float bv = c0k;
+                int32_t bi = c0i;
+                float bs = c0s;
+                if (c1k > bv || (c1k == bv && c1i < bi)) { bv = c1k; bi = c1i; bs = c1s; }
+                if (c2k > bv || (c2k == bv && c2i < bi)) { bv = c2k; bi = c2i; bs = c2s; }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+                    const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+                    const float os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
+                    if (ov > bv || (ov == bv && oi < bi)) {
+                        bv = ov;
+                        bi = oi;
+                        bs = os;
+                    }
+                }
+                if (bi == c0i) c0k = -INFINITY;
+                else if (bi == c1i) c1k = -INFINITY;
+                else if (bi == c2i) c2k = -INFINITY;
+                sum += bs;
+                if (lane == k) {
+                    out_i = bi;
+                    out_s = bs;
+                }
+            }
+            if (lane < 10) {
+                const float inv = (sum > 0.0f) ? (routed_scale / sum) : 0.0f;
+                topk_ids[static_cast<size_t>(tok) * top_k + lane] = out_i;
+                topk_weights[static_cast<size_t>(tok) * top_k + lane] = out_s * inv;
+            }
+        }
+        return;
+    }
+
     for (int e = tid; e < num_experts; e += kRouterThreads) {
         const float p = sigmoid_f(row[e]);
         const float b = (router_biases != nullptr) ? router_biases[e] : 0.0f;
@@ -116,9 +207,6 @@ __device__ void latent_moe_router_topk_stage(
         s_keys[e] = p + b;
     }
     __syncthreads();
-
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
 
     for (int k = 0; k < top_k; ++k) {
         float best_v = -INFINITY;
@@ -258,9 +346,6 @@ __device__ __forceinline__ void mxfp4_w1_body(
     float inv_clamp) {
     __shared__ __align__(16) float sx[kMaxLatSmem];
     __shared__ __align__(32) uint32_t s_w_cta[16 * 102];  // 6,528 B = 204 u32x8 for 16 rows x 408 B
-    for (int d = tid; d < n_lat; d += 256) {
-        sx[d] = __bfloat162float(x_row[d]);
-    }
 
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -271,9 +356,19 @@ __device__ __forceinline__ void mxfp4_w1_body(
                          ((reinterpret_cast<uintptr_t>(blob) & 31u) == 0u);
 
     if (fast_v8) {
+        u32x8 w_pre{};
         if (tid < 204) {
             const u32x8* src_v8 = reinterpret_cast<const u32x8*>(blob + static_cast<size_t>(r0_cta) * 408u);
-            reinterpret_cast<u32x8*>(s_w_cta)[tid] = ld_v8_u32_ef(src_v8 + tid);
+            w_pre = ld_v8_u32_ef(src_v8 + tid);
+        }
+        if (tid < 192) {
+            const uint2 raw = *reinterpret_cast<const uint2*>(x_row + tid * 4);
+            const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
+            const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
+            *reinterpret_cast<float4*>(sx + tid * 4) = make_float4(lo.x, lo.y, hi.x, hi.y);
+        }
+        if (tid < 204) {
+            reinterpret_cast<u32x8*>(s_w_cta)[tid] = w_pre;
         }
         __syncthreads();
 
@@ -309,6 +404,9 @@ __device__ __forceinline__ void mxfp4_w1_body(
         return;
     }
 
+    for (int d = tid; d < n_lat; d += 256) {
+        sx[d] = __bfloat162float(x_row[d]);
+    }
     __syncthreads();
 #pragma unroll 1
     for (int r = 0; r < kW1RowsPerWarp; ++r) {
@@ -385,6 +483,7 @@ constexpr int kW2Threads = kW2Warps * 32;
 constexpr int kW2RowsPerWarp = 1;
 constexpr int kW2RowsPerCta = kW2Warps * kW2RowsPerWarp;
 
+template <bool WRITE_PARTIAL = false>
 __device__ __forceinline__ void mxfp4_w2_body(
     int active_idx,
     int row_block,
@@ -399,6 +498,21 @@ __device__ __forceinline__ void mxfp4_w2_body(
     int n_ff) {
     __shared__ __align__(16) __nv_bfloat16 smid[kMaxFfSmem];
     __shared__ __align__(32) uint32_t s_w32[kW2Warps][272];  // 1,088 B = 34 u32x8 (64 MXFP4 blocks) per warp
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n_blocks = n_ff / 32;
+    const size_t row_stride = static_cast<size_t>(n_blocks) * kMxfp4BlockBytes;
+    const int row = row_block * kW2RowsPerCta + warp;
+    const uint8_t* w2_row = (row < n_lat) ? (blob + w2_offset + static_cast<size_t>(row) * row_stride) : nullptr;
+    const bool fast_v8 = (n_ff == 4096) && (row < n_lat) && ((reinterpret_cast<uintptr_t>(w2_row) & 31u) == 0u);
+
+    u32x8 p0{}, p0_extra{};
+    if (fast_v8) {
+        const u32x8* src0 = reinterpret_cast<const u32x8*>(w2_row);
+        p0 = ld_v8_u32_ef(src0 + lane);
+        if (lane < 2) p0_extra = ld_v8_u32_ef(src0 + 32 + lane);
+    }
+
     const __nv_bfloat16* mid = mid_in + static_cast<size_t>(active_idx) * n_ff;
     const int n_ff_u4 = n_ff >> 3;
     const uint4* src_u4 = reinterpret_cast<const uint4*>(mid);
@@ -406,28 +520,34 @@ __device__ __forceinline__ void mxfp4_w2_body(
     for (int i = tid; i < n_ff_u4; i += kW2Threads) {
         dst_u4[i] = src_u4[i];
     }
+    if (fast_v8) {
+        u32x8* dst_v8 = reinterpret_cast<u32x8*>(s_w32[warp]);
+        dst_v8[lane] = p0;
+        if (lane < 2) dst_v8[32 + lane] = p0_extra;
+    }
     __syncthreads();
-
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int n_blocks = n_ff / 32;
-    const size_t row_stride = static_cast<size_t>(n_blocks) * kMxfp4BlockBytes;
-    const int row = row_block * kW2RowsPerCta + warp;
     if (row >= n_lat) return;
 
-    const uint8_t* w2_row = blob + w2_offset + static_cast<size_t>(row) * row_stride;
     float dot = 0.0f;
-    if (n_ff == 4096 && ((reinterpret_cast<uintptr_t>(w2_row) & 31u) == 0u)) {
+    if (fast_v8) {
+        const u32x8* src1 = reinterpret_cast<const u32x8*>(w2_row + 1088u);
+        u32x8 p1 = ld_v8_u32_ef(src1 + lane);
+        u32x8 p1_extra{};
+        if (lane < 2) p1_extra = ld_v8_u32_ef(src1 + 32 + lane);
+
         const int sub_b = lane >> 2;    // 0..7
         const int j0 = (lane & 3) * 4;  // 0, 4, 8, 12
         const uint8_t* w_bytes = reinterpret_cast<const uint8_t*>(s_w32[warp]);
+        u32x8* dst_v8 = reinterpret_cast<u32x8*>(s_w32[warp]);
         float acc = 0.0f;
+#pragma unroll
         for (int half = 0; half < 2; ++half) {
-            const u32x8* src_v8 = reinterpret_cast<const u32x8*>(w2_row + static_cast<size_t>(half) * 1088u);
-            u32x8* dst_v8 = reinterpret_cast<u32x8*>(s_w32[warp]);
-            dst_v8[lane] = ld_v8_u32_ef(src_v8 + lane);
-            if (lane < 2) dst_v8[32 + lane] = ld_v8_u32_ef(src_v8 + 32 + lane);
-            __syncwarp();
+            if (half == 1) {
+                __syncwarp();
+                dst_v8[lane] = p1;
+                if (lane < 2) dst_v8[32 + lane] = p1_extra;
+                __syncwarp();
+            }
             for (int b_off = 0; b_off < 64; b_off += 8) {
                 const int b_cur = half * 64 + b_off + sub_b;
                 const uint8_t* my_blk = w_bytes + (b_off + sub_b) * kMxfp4BlockBytes;
@@ -448,14 +568,17 @@ __device__ __forceinline__ void mxfp4_w2_body(
                 sub_acc = fmaf(f3.x, xl1.y, fmaf(f3.y, xh1.y, sub_acc));
                 acc = fmaf(sub_acc, d, acc);
             }
-            __syncwarp();
         }
         dot = warp_reduce_sum(acc);
     } else {
         dot = mxfp4_row_dot_smem_bf16_warp(w2_row, smid, s_w32[warp], n_blocks, lane);
     }
     if (lane == 0) {
-        atomicAdd(&y_lat_accum[static_cast<size_t>(tok) * n_lat + row], dot * weight);
+        if constexpr (WRITE_PARTIAL) {
+            y_lat_accum[static_cast<size_t>(active_idx) * n_lat + row] = dot * weight;
+        } else {
+            atomicAdd(&y_lat_accum[static_cast<size_t>(tok) * n_lat + row], dot * weight);
+        }
     }
 }
 
@@ -474,7 +597,9 @@ __device__ void latent_moe_group_tiles_stage(
     int32_t* __restrict__ d_n_tiles,
     int32_t* __restrict__ sorted_tok,
     int32_t* __restrict__ sorted_pair,
-    float* __restrict__ sorted_w) {
+    float* __restrict__ sorted_w,
+    int32_t* __restrict__ exp_start,
+    int32_t* __restrict__ exp_cnt) {
     __shared__ int32_t s_count[kMaxExperts];
     __shared__ int32_t s_next[kMaxExperts];
     __shared__ int32_t s_wsum_c[16];
@@ -536,6 +661,8 @@ __device__ void latent_moe_group_tiles_stage(
         const int first = s_woff_c[warp] + sc - c;
         const int tbase = s_woff_t[warp] + st - nt;
         s_next[tid] = first;
+        if (exp_start != nullptr) exp_start[tid] = first;
+        if (exp_cnt != nullptr) exp_cnt[tid] = c;
         for (int m = 0; m < nt; ++m) {
             const int off = m * tile_m;
             tile_eid[tbase + m] = tid;
@@ -799,6 +926,115 @@ __device__ void latent_rmsnorm_stage(
     }
 }
 
+__device__ __forceinline__ float lat_subwarp4_max(float v) {
+    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 2));
+    v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, 1));
+    return v;
+}
+
+__device__ __forceinline__ void lat_ue8m0_from_amax(float amax, uint8_t& e8m0_out, float& inv_scale_out) {
+    const float scaled = amax * (1.0f / 448.0f);
+    const uint32_t bits = __float_as_uint(scaled);
+    const uint32_t exponent = (bits >> 23) & 0xFFu;
+    const uint32_t mantissa = bits & 0x7FFFFFu;
+    const uint32_t round_up = (mantissa != 0u) && ((exponent != 0u) || (mantissa > 0x400000u)) ? 1u : 0u;
+    uint32_t e8m0 = exponent + round_up;
+    if (e8m0 > 254u) e8m0 = 254u;
+    e8m0_out = static_cast<uint8_t>(e8m0);
+    inv_scale_out = (e8m0 == 0u) ? 0.0f : __uint_as_float((254u - e8m0) << 23);
+}
+
+__device__ __forceinline__ uint32_t lat_f32x4_to_e4m3x4(float a, float b, float c, float d) {
+    a = fminf(fmaxf(a, -448.0f), 448.0f);
+    b = fminf(fmaxf(b, -448.0f), 448.0f);
+    c = fminf(fmaxf(c, -448.0f), 448.0f);
+    d = fminf(fmaxf(d, -448.0f), 448.0f);
+    const uint16_t lo = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3));
+    const uint16_t hi = static_cast<uint16_t>(__nv_cvt_float2_to_fp8x2(make_float2(c, d), __NV_SATFINITE, __NV_E4M3));
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+
+__device__ __forceinline__ float4 lat_bf16_round4(float4 v) {
+    const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+    const float2 fl = __bfloat1622float2(lo);
+    const float2 fh = __bfloat1622float2(hi);
+    return make_float4(fl.x, fl.y, fh.x, fh.y);
+}
+
+// Fused Latent RMSNorm + 128x4 swizzled MXFP8 quant for n_lat == 768 (96 threads = 3 warps, 8 elems/thread).
+__device__ void latent_rmsnorm_quant_swz_768_stage(
+    int tok,
+    int tid,
+    const float* __restrict__ y_lat_accum,
+    const float* __restrict__ norm_w,
+    uint32_t* __restrict__ q_u32,
+    uint8_t* __restrict__ scale_swz,
+    int num_tokens,
+    float eps) {
+    constexpr int kLat = 768;
+    constexpr int kBlocks128 = kLat / 128;  // 6
+    if (tok >= num_tokens) {
+        if (tid < kBlocks128) {
+            const size_t idx =
+                (static_cast<size_t>(tok / 128) * kBlocks128 + tid) * 512u +
+                static_cast<size_t>(tok % 32) * 16u +
+                static_cast<size_t>((tok % 128) / 32) * 4u;
+            *reinterpret_cast<uint32_t*>(scale_swz + idx) = 0u;
+        }
+        return;
+    }
+
+    __shared__ float s_sum[3];
+    const int d = tid * 8;
+    const float* src = y_lat_accum + static_cast<size_t>(tok) * kLat + d;
+    const float4 x0 = lat_bf16_round4(*reinterpret_cast<const float4*>(src));
+    const float4 x1 = lat_bf16_round4(*reinterpret_cast<const float4*>(src + 4));
+
+    float ss = fmaf(x0.x, x0.x, fmaf(x0.y, x0.y, fmaf(x0.z, x0.z, fmaf(x0.w, x0.w,
+               fmaf(x1.x, x1.x, fmaf(x1.y, x1.y, fmaf(x1.z, x1.z, x1.w * x1.w)))))));
+    ss = warp_reduce_sum(ss);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) s_sum[warp] = ss;
+    __syncthreads();
+    const float tot = s_sum[0] + s_sum[1] + s_sum[2];
+    const float inv_rms = rsqrtf(tot * (1.0f / static_cast<float>(kLat)) + eps);
+
+    const float4 nw0 = __ldg(reinterpret_cast<const float4*>(norm_w + d));
+    const float4 nw1 = __ldg(reinterpret_cast<const float4*>(norm_w + d + 4));
+    const float4 y0 = lat_bf16_round4(make_float4(
+        x0.x * inv_rms * nw0.x, x0.y * inv_rms * nw0.y,
+        x0.z * inv_rms * nw0.z, x0.w * inv_rms * nw0.w));
+    const float4 y1 = lat_bf16_round4(make_float4(
+        x1.x * inv_rms * nw1.x, x1.y * inv_rms * nw1.y,
+        x1.z * inv_rms * nw1.z, x1.w * inv_rms * nw1.w));
+
+    float amax = fmaxf(fmaxf(fmaxf(fabsf(y0.x), fabsf(y0.y)), fmaxf(fabsf(y0.z), fabsf(y0.w))),
+                       fmaxf(fmaxf(fabsf(y1.x), fabsf(y1.y)), fmaxf(fabsf(y1.z), fabsf(y1.w))));
+    amax = lat_subwarp4_max(amax);
+    uint8_t e8 = 0;
+    float inv_s = 0.0f;
+    lat_ue8m0_from_amax(amax, e8, inv_s);
+    const uint32_t q0 = lat_f32x4_to_e4m3x4(y0.x * inv_s, y0.y * inv_s, y0.z * inv_s, y0.w * inv_s);
+    const uint32_t q1 = lat_f32x4_to_e4m3x4(y1.x * inv_s, y1.y * inv_s, y1.z * inv_s, y1.w * inv_s);
+    *reinterpret_cast<uint2*>(q_u32 + static_cast<size_t>(tok) * (kLat / 4) + tid * 2) = make_uint2(q0, q1);
+
+    const int half_base = lane & 16;
+    const uint32_t s0 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(e8), half_base + 0);
+    const uint32_t s1 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(e8), half_base + 4);
+    const uint32_t s2 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(e8), half_base + 8);
+    const uint32_t s3 = __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(e8), half_base + 12);
+    if ((lane & 15) == 0) {
+        const int b = tid >> 4;
+        const size_t idx =
+            (static_cast<size_t>(tok / 128) * kBlocks128 + b) * 512u +
+            static_cast<size_t>(tok % 32) * 16u +
+            static_cast<size_t>((tok % 128) / 32) * 4u;
+        *reinterpret_cast<uint32_t*>(scale_swz + idx) = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+    }
+}
+
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(kRouterThreads) void latent_moe_router_topk_kernel(
@@ -884,8 +1120,24 @@ extern "C" __global__ __launch_bounds__(kW2Threads) void mxfp4_nongated_w2_index
     const int active_idx = blockIdx.y;
     const int tok = active_idx / top_k;
     const int32_t eid = topk_ids[active_idx];
-    mxfp4_w2_body(active_idx, blockIdx.x, threadIdx.x, layer_expert_table[eid], w2_offset,
-                  tok, topk_weights[active_idx], mid_in, y_lat_accum, n_lat, n_ff);
+    mxfp4_w2_body<false>(active_idx, blockIdx.x, threadIdx.x, layer_expert_table[eid], w2_offset,
+                         tok, topk_weights[active_idx], mid_in, y_lat_accum, n_lat, n_ff);
+}
+
+extern "C" __global__ __launch_bounds__(kW2Threads) void mxfp4_nongated_w2_indexed_det_kernel(
+    const uint8_t* const* __restrict__ layer_expert_table,
+    size_t w2_offset,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    const __nv_bfloat16* __restrict__ mid_in,
+    float* __restrict__ partial_pairs,
+    int top_k,
+    int n_lat,
+    int n_ff) {
+    const int active_idx = blockIdx.y;
+    const int32_t eid = topk_ids[active_idx];
+    mxfp4_w2_body<true>(active_idx, blockIdx.x, threadIdx.x, layer_expert_table[eid], w2_offset,
+                        0, topk_weights[active_idx], mid_in, partial_pairs, n_lat, n_ff);
 }
 
 extern "C" __global__ __launch_bounds__(256) void latent_rmsnorm_kernel(
@@ -910,10 +1162,13 @@ extern "C" __global__ __launch_bounds__(kMaxExperts) void latent_moe_group_tiles
     int32_t* __restrict__ d_n_tiles,
     int32_t* __restrict__ sorted_tok,
     int32_t* __restrict__ sorted_pair,
-    float* __restrict__ sorted_w) {
+    float* __restrict__ sorted_w,
+    int32_t* __restrict__ exp_start,
+    int32_t* __restrict__ exp_cnt) {
     latent_moe_group_tiles_stage(
         threadIdx.x, topk_ids, topk_weights, num_tokens, top_k, num_experts, tile_m,
-        tile_eid, tile_start, tile_cnt, d_n_tiles, sorted_tok, sorted_pair, sorted_w);
+        tile_eid, tile_start, tile_cnt, d_n_tiles, sorted_tok, sorted_pair, sorted_w,
+        exp_start, exp_cnt);
 }
 
 extern "C" __global__ __launch_bounds__(kMmaThreads) void mxfp4_grouped_mma_w1_kernel(
@@ -970,7 +1225,7 @@ extern "C" __global__ __launch_bounds__(kMmaThreads) void mxfp4_grouped_mma_w1_m
     int n_lat,
     float clamp_scale,
     float inv_clamp) {
-    mxfp4_grouped_mma_stage<false, kMoePrefillTileM>(
+    mxfp4_grouped_mma_stage<false, 32>(
         blockIdx.x, blockIdx.y, 0, 1, threadIdx.x, layer_expert_table, 0u,
         tile_eid, tile_start, tile_cnt, d_n_tiles, sorted_tok, sorted_pair, nullptr,
         h_lat, mid_out, nullptr, n_ff, n_lat, clamp_scale, inv_clamp);
@@ -990,7 +1245,7 @@ extern "C" __global__ __launch_bounds__(kMmaThreads) void mxfp4_grouped_mma_w2_m
     float* __restrict__ y_lat_accum,
     int n_lat,
     int n_ff) {
-    mxfp4_grouped_mma_stage<true, kMoePrefillTileM>(
+    mxfp4_grouped_mma_stage<true, 32>(
         blockIdx.x, blockIdx.y, blockIdx.z, gridDim.z, threadIdx.x, layer_expert_table, w2_offset,
         tile_eid, tile_start, tile_cnt, d_n_tiles, sorted_tok, sorted_pair, sorted_w,
         mid_in, nullptr, y_lat_accum, n_lat, n_ff, 0.0f, 0.0f);
@@ -1094,6 +1349,25 @@ void launch_mxfp4_nongated_w2_indexed(
         layer_expert_table, w2_offset, topk_ids, topk_weights, mid_in, y_lat_accum, top_k, n_lat, n_ff);
 }
 
+void launch_mxfp4_nongated_w2_indexed_det(
+    const uint8_t* const* layer_expert_table,
+    size_t w2_offset,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const __nv_bfloat16* mid_in,
+    float* partial_pairs,
+    int num_tokens,
+    int top_k,
+    int n_lat,
+    int n_ff,
+    cudaStream_t stream) {
+    const int n_active = num_tokens * top_k;
+    if (n_active <= 0 || n_lat <= 0 || n_ff <= 0) return;
+    const dim3 grid((n_lat + kW2RowsPerCta - 1) / kW2RowsPerCta, n_active);
+    mxfp4_nongated_w2_indexed_det_kernel<<<grid, kW2Threads, 0, stream>>>(
+        layer_expert_table, w2_offset, topk_ids, topk_weights, mid_in, partial_pairs, top_k, n_lat, n_ff);
+}
+
 void launch_latent_rmsnorm(
     const float* y_lat_accum,
     const float* norm_w,
@@ -1104,6 +1378,33 @@ void launch_latent_rmsnorm(
     cudaStream_t stream) {
     if (num_tokens <= 0 || n_lat <= 0) return;
     latent_rmsnorm_kernel<<<num_tokens, 256, 0, stream>>>(y_lat_accum, norm_w, y_normed, n_lat, eps);
+}
+
+extern "C" __global__ __launch_bounds__(96, 4) void latent_rmsnorm_quant_swz_768_kernel(
+    const float* __restrict__ y_lat_accum,
+    const float* __restrict__ norm_w,
+    uint32_t* __restrict__ q_u32,
+    uint8_t* __restrict__ scale_swz,
+    int num_tokens,
+    float eps) {
+    latent_rmsnorm_quant_swz_768_stage(
+        static_cast<int>(blockIdx.x), static_cast<int>(threadIdx.x),
+        y_lat_accum, norm_w, q_u32, scale_swz, num_tokens, eps);
+}
+
+void launch_latent_rmsnorm_quant_swz(
+    const float* y_lat_accum,
+    const float* norm_w,
+    uint8_t* q_fp8,
+    uint8_t* scale_swz,
+    int num_tokens,
+    int n_lat,
+    float eps,
+    cudaStream_t stream) {
+    if (num_tokens <= 0 || n_lat != 768 || q_fp8 == nullptr || scale_swz == nullptr) return;
+    const int m_pad = ((num_tokens + 127) / 128) * 128;
+    latent_rmsnorm_quant_swz_768_kernel<<<m_pad, 96, 0, stream>>>(
+        y_lat_accum, norm_w, reinterpret_cast<uint32_t*>(q_fp8), scale_swz, num_tokens, eps);
 }
 
 void launch_latent_moe_group_tiles(
@@ -1120,11 +1421,14 @@ void launch_latent_moe_group_tiles(
     int32_t* sorted_tok,
     int32_t* sorted_pair,
     float* sorted_w,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    int32_t* exp_start,
+    int32_t* exp_cnt) {
     if (num_tokens <= 0 || top_k <= 0 || num_experts <= 0) return;
     latent_moe_group_tiles_kernel<<<1, kMaxExperts, 0, stream>>>(
         topk_ids, topk_weights, num_tokens, top_k, num_experts, tile_m,
-        tile_eid, tile_start, tile_cnt, d_n_tiles, sorted_tok, sorted_pair, sorted_w);
+        tile_eid, tile_start, tile_cnt, d_n_tiles, sorted_tok, sorted_pair, sorted_w,
+        exp_start, exp_cnt);
 }
 
 void launch_mxfp4_grouped_w1_mma(

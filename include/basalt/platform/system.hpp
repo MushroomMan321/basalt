@@ -78,4 +78,10 @@ ThreadWaits threads_in_disk_wait();
 /// started.
 std::optional<std::string> capture_output(const std::vector<std::string>& argv, bool include_stderr);
 
+/// Sets environment variable `name` to `value` only if `name` is not already defined in the process environment.
+void set_env_default(const char* name, const char* value);
+
+/// Returns the value of environment variable `name`, or an empty string if unset.
+std::string get_env(const char* name);
+
 }  // namespace basalt::platform
