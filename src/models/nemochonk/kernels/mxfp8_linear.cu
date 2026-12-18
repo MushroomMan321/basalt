@@ -1,5 +1,5 @@
-// src/models/nemochonk/kernels/mxfp8_linear.cu - Native block_mxfp8 (type 46) dynamic act quant, decode GEMV,
-// and prefill BF16 dequant kernels for sm_120a / sm_121a.
+// src/models/nemochonk/kernels/mxfp8_linear.cu - Multi-token weight-reusing block_mxfp8 (type 46) GEMV,
+// dynamic 1x32 MXFP8 activation quantizer, and prefill BF16 dequantizer for sm_120a / sm_121a.
 #include "models/nemochonk/kernels/mxfp8_linear.hpp"
 
 #include <cuda_bf16.h>
@@ -14,6 +14,9 @@ namespace {
 constexpr int kMxfp8BlockBytes = 132;  // 4 UE8M0 scale bytes + 128 E4M3 code bytes per 128 values
 constexpr int kWarpsPerBlock = 8;
 constexpr int kBlockThreads = kWarpsPerBlock * 32;  // 256
+constexpr int kGemvWarps = 4;
+constexpr int kGemvThreads = kGemvWarps * 32;       // 128 (higher CTA count across 188 SMs)
+constexpr int kMaxTileT = 4;                        // read weight matrix ONCE across up to 4 tokens (MTP verify / c=4)!
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
 #pragma unroll
@@ -35,6 +38,12 @@ __device__ __forceinline__ float e4m3_to_f32(uint8_t b) {
     __nv_fp8_e4m3 q;
     q.__x = b;
     return static_cast<float>(q);
+}
+
+__device__ __forceinline__ float4 e4m3x4_to_f4(uint32_t packed) {
+    __nv_fp8x4_e4m3 q;
+    q.__x = packed;
+    return static_cast<float4>(q);
 }
 
 __device__ __forceinline__ float ue8m0_to_f32(uint8_t e) {
@@ -87,44 +96,75 @@ __device__ void quant_act_mxfp8_1x32_stage(
     }
 }
 
-// Stage 2: Native block_mxfp8 GEMV (1 warp per output row, 8 warps/block).
-// Each lane processes 1 element of each 32-value sub-block across all 4 sub-blocks of a 128-value block_mxfp8.
-__device__ void mxfp8_linear_gemv_stage(
-    int tok,
+// Stage 2: Multi-token weight-reusing block_mxfp8 GEMV (1..4 tokens processed per weight read!).
+// Reads each 132B weight block ONCE via 128B-coalesced __ldcs, and accumulates up to 4 tokens in registers.
+template <int TILE_T>
+__device__ void mxfp8_linear_gemv_tiled_stage(
+    int tok_base,
     int row_block,
     int tid,
     const uint8_t* __restrict__ x_fp8,
     const uint8_t* __restrict__ x_scale,
     const uint8_t* __restrict__ w_mxfp8,
     __nv_bfloat16* __restrict__ y_bf16,
+    int num_tokens,
     int N,
     int K) {
+    extern __shared__ uint32_t smem_raw[];
+    const int n_u32 = K / 4;
+    const int n_groups = K / 32;
+    const int valid_t = min(TILE_T, num_tokens - tok_base);
+
+    uint32_t* sx_u32 = smem_raw;
+    float* sxs = reinterpret_cast<float*>(smem_raw + static_cast<size_t>(TILE_T) * n_u32);
+
+    for (int t = 0; t < valid_t; ++t) {
+        const uint32_t* x_row_u32 = reinterpret_cast<const uint32_t*>(x_fp8 + static_cast<size_t>(tok_base + t) * K);
+        const uint8_t* xs_row = x_scale + static_cast<size_t>(tok_base + t) * n_groups;
+        uint32_t* dst_x = sx_u32 + static_cast<size_t>(t) * n_u32;
+        float* dst_s = sxs + static_cast<size_t>(t) * n_groups;
+        for (int i = tid; i < n_u32; i += kGemvThreads) dst_x[i] = x_row_u32[i];
+        for (int g = tid; g < n_groups; g += kGemvThreads) dst_s[g] = ue8m0_to_f32(xs_row[g]);
+    }
+    __syncthreads();
+
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int row = row_block * kWarpsPerBlock + warp;
+    const int row = row_block * kGemvWarps + warp;
     if (row >= N) return;
 
     const int n_blocks = K / 128;
-    const int n_groups = K / 32;
+    const int sb = lane >> 3;
     const uint8_t* w_row = w_mxfp8 + static_cast<size_t>(row) * static_cast<size_t>(n_blocks) * kMxfp8BlockBytes;
-    const uint8_t* x_row = x_fp8 + static_cast<size_t>(tok) * K;
-    const uint8_t* xs_row = x_scale + static_cast<size_t>(tok) * n_groups;
 
-    float acc = 0.0f;
+    float acc[TILE_T];
+#pragma unroll
+    for (int t = 0; t < TILE_T; ++t) acc[t] = 0.0f;
+
     for (int b = 0; b < n_blocks; ++b) {
         const uint8_t* blk = w_row + static_cast<size_t>(b) * kMxfp8BlockBytes;
+        const float sw = ue8m0_to_f32(__ldcs(blk + sb));
+        const float4 wf = e4m3x4_to_f4(__ldcs(reinterpret_cast<const uint32_t*>(blk + 4) + lane));
+
 #pragma unroll
-        for (int sb = 0; sb < 4; ++sb) {
-            const float sw = ue8m0_to_f32(blk[sb]);
-            const float sx = ue8m0_to_f32(xs_row[b * 4 + sb]);
-            const float wv = e4m3_to_f32(blk[4 + sb * 32 + lane]);
-            const float xv = e4m3_to_f32(x_row[b * 128 + sb * 32 + lane]);
-            acc = fmaf(wv * xv, sw * sx, acc);
+        for (int t = 0; t < TILE_T; ++t) {
+            if (t < valid_t) {
+                const float sc = sw * sxs[static_cast<size_t>(t) * n_groups + b * 4 + sb];
+                const float4 xf = e4m3x4_to_f4(sx_u32[static_cast<size_t>(t) * n_u32 + b * 32 + lane]);
+                const float p = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, fmaf(wf.z, xf.z, wf.w * xf.w)));
+                acc[t] = fmaf(p, sc, acc[t]);
+            }
         }
     }
-    const float sum = warp_reduce_sum(acc);
-    if (lane == 0) {
-        y_bf16[static_cast<size_t>(tok) * N + row] = __float2bfloat16(sum);
+
+#pragma unroll
+    for (int t = 0; t < TILE_T; ++t) {
+        if (t < valid_t) {
+            const float sum = warp_reduce_sum(acc[t]);
+            if (lane == 0) {
+                y_bf16[static_cast<size_t>(tok_base + t) * N + row] = __float2bfloat16(sum);
+            }
+        }
     }
 }
 
@@ -161,14 +201,27 @@ extern "C" __global__ __launch_bounds__(kBlockThreads) void quant_act_mxfp8_1x32
     quant_act_mxfp8_1x32_stage(blockIdx.y, blockIdx.x, threadIdx.x, x_bf16, x_fp8, x_scale, K);
 }
 
-extern "C" __global__ __launch_bounds__(kBlockThreads) void mxfp8_linear_gemv_kernel(
+extern "C" __global__ __launch_bounds__(kGemvThreads) void mxfp8_linear_gemv_kernel(
     const uint8_t* __restrict__ x_fp8,
     const uint8_t* __restrict__ x_scale,
     const uint8_t* __restrict__ w_mxfp8,
     __nv_bfloat16* __restrict__ y_bf16,
+    int num_tokens,
     int N,
     int K) {
-    mxfp8_linear_gemv_stage(blockIdx.y, blockIdx.x, threadIdx.x, x_fp8, x_scale, w_mxfp8, y_bf16, N, K);
+    mxfp8_linear_gemv_tiled_stage<1>(blockIdx.y, blockIdx.x, threadIdx.x, x_fp8, x_scale, w_mxfp8, y_bf16, num_tokens, N, K);
+}
+
+extern "C" __global__ __launch_bounds__(kGemvThreads) void mxfp8_linear_gemv_t4_kernel(
+    const uint8_t* __restrict__ x_fp8,
+    const uint8_t* __restrict__ x_scale,
+    const uint8_t* __restrict__ w_mxfp8,
+    __nv_bfloat16* __restrict__ y_bf16,
+    int num_tokens,
+    int N,
+    int K) {
+    mxfp8_linear_gemv_tiled_stage<kMaxTileT>(
+        blockIdx.y * kMaxTileT, blockIdx.x, threadIdx.x, x_fp8, x_scale, w_mxfp8, y_bf16, num_tokens, N, K);
 }
 
 extern "C" __global__ __launch_bounds__(kBlockThreads) void mxfp8_dequant_to_bf16_kernel(
@@ -201,8 +254,17 @@ void launch_mxfp8_linear_gemv(
     int K,
     cudaStream_t stream) {
     if (num_tokens <= 0 || N <= 0 || K <= 0) return;
-    const dim3 grid((N + kWarpsPerBlock - 1) / kWarpsPerBlock, num_tokens);
-    mxfp8_linear_gemv_kernel<<<grid, kBlockThreads, 0, stream>>>(x_fp8, x_scale, w_mxfp8, y_bf16, N, K);
+    const size_t per_tok_smem = static_cast<size_t>(K) + static_cast<size_t>(K / 32) * sizeof(float);
+    // Use 4-token weight-reusing tile whenever T >= 2 and 4 tokens fit comfortably in 48 KB SMEM (K <= 8192).
+    if (num_tokens >= 2 && per_tok_smem * kMaxTileT <= 40960u) {
+        const dim3 grid((N + kGemvWarps - 1) / kGemvWarps, (num_tokens + kMaxTileT - 1) / kMaxTileT);
+        mxfp8_linear_gemv_t4_kernel<<<grid, kGemvThreads, per_tok_smem * kMaxTileT, stream>>>(
+            x_fp8, x_scale, w_mxfp8, y_bf16, num_tokens, N, K);
+    } else {
+        const dim3 grid((N + kGemvWarps - 1) / kGemvWarps, num_tokens);
+        mxfp8_linear_gemv_kernel<<<grid, kGemvThreads, per_tok_smem, stream>>>(
+            x_fp8, x_scale, w_mxfp8, y_bf16, num_tokens, N, K);
+    }
 }
 
 void launch_mxfp8_dequant_to_bf16(

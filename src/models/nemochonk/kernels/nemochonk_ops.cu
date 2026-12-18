@@ -38,13 +38,15 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* smem, int tid)
     const int lane = tid & 31;
     if (lane == 0) smem[warp] = v;
     __syncthreads();
-    float tot = (tid < kWarps) ? smem[tid] : 0.0f;
     if (warp == 0) {
+        float tot = (lane < kWarps) ? smem[lane] : 0.0f;
         tot = warp_reduce_sum(tot);
         if (lane == 0) smem[0] = tot;
     }
     __syncthreads();
-    return smem[0];
+    const float out = smem[0];
+    __syncthreads();
+    return out;
 }
 
 __device__ void embed_tile_wide_stage(
@@ -180,6 +182,9 @@ __device__ void bf16_to_q8_0_rows_stage(
     dst[2 + lane] = static_cast<uint8_t>(static_cast<int8_t>(q));
 }
 
+constexpr int kMtpAttnWarps = 16;
+constexpr int kMtpAttnThreads = kMtpAttnWarps * 32;  // 512
+
 __device__ void dsa_sparse_mqa_attn_bf16_stage(
     int tok,
     int head,
@@ -189,46 +194,72 @@ __device__ void dsa_sparse_mqa_attn_bf16_stage(
     const int32_t* __restrict__ topk_indices,
     __nv_bfloat16* __restrict__ out,
     int topk) {
-    __shared__ float s_reduce[8];
+    __shared__ float s_m[kMtpAttnWarps];
+    __shared__ float s_l[kMtpAttnWarps];
+    __shared__ float s_acc[kMtpAttnWarps][kMqaDim];
+
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    const __nv_bfloat16* q_row = q_mqa + (static_cast<size_t>(tok) * kMqaHeads + head) * kMqaDim;
 
-    const float q_val = __bfloat162float(
-        q_mqa[(static_cast<size_t>(tok) * kMqaHeads + head) * kMqaDim + tid]) * kMqaScale;
+    float qv[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        qv[i] = __bfloat162float(q_row[lane + i * 32]) * kMqaScale;
+    }
+
     const int32_t* sel = topk_indices + static_cast<size_t>(tok) * topk;
-
     float m_max = -INFINITY;
     float l_sum = 0.0f;
-    float acc = 0.0f;
+    float av[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
-    for (int i = 0; i < topk; ++i) {
-        const int32_t slot = sel[i];
+    for (int idx = warp; idx < topk; idx += kMtpAttnWarps) {
+        const int32_t slot = sel[idx];
         if (slot < 0) break;
         const __nv_bfloat16* row = kv_cache_bf16 + static_cast<size_t>(slot) * (2 * kMqaDim);
-        const float k_val = __bfloat162float(row[tid]);
-        const float v_val = __bfloat162float(row[kMqaDim + tid]);
-
-        const float w_dot = warp_reduce_sum(q_val * k_val);
-        if (lane == 0) s_reduce[warp] = w_dot;
-        __syncthreads();
-        float logit = (tid < 8) ? s_reduce[tid] : 0.0f;
-        if (warp == 0) {
-            logit = warp_reduce_sum(logit);
-            if (lane == 0) s_reduce[0] = logit;
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            dot = fmaf(qv[i], __bfloat162float(__ldcs(row + lane + i * 32)), dot);
         }
-        __syncthreads();
-        const float score = s_reduce[0];
-
+        const float score = warp_reduce_sum(dot);
         const float m_new = fmaxf(m_max, score);
         const float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - m_new);
         const float beta = expf(score - m_new);
-        acc = fmaf(acc, alpha, beta * v_val);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            av[i] = fmaf(av[i], alpha, beta * __bfloat162float(__ldcs(row + kMqaDim + lane + i * 32)));
+        }
         l_sum = fmaf(l_sum, alpha, beta);
         m_max = m_new;
     }
 
-    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    out[(static_cast<size_t>(tok) * kMqaHeads + head) * kMqaDim + tid] = __float2bfloat16(acc * inv_l);
+    if (lane == 0) {
+        s_m[warp] = m_max;
+        s_l[warp] = l_sum;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        s_acc[warp][lane + i * 32] = av[i];
+    }
+    __syncthreads();
+
+    if (tid < kMqaDim) {
+        float gm = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < kMtpAttnWarps; ++w) gm = fmaxf(gm, s_m[w]);
+        float gl = 0.0f, ga = 0.0f;
+#pragma unroll
+        for (int w = 0; w < kMtpAttnWarps; ++w) {
+            if (s_l[w] > 0.0f) {
+                const float fac = expf(s_m[w] - gm);
+                gl = fmaf(s_l[w], fac, gl);
+                ga = fmaf(s_acc[w][tid], fac, ga);
+            }
+        }
+        const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
+        out[(static_cast<size_t>(tok) * kMqaHeads + head) * kMqaDim + tid] = __float2bfloat16(ga * inv_l);
+    }
 }
 
 __device__ void argmax_f32_stage(
@@ -362,7 +393,7 @@ extern "C" __global__ __launch_bounds__(kThreads) void bf16_to_q8_0_rows_kernel(
     const __nv_bfloat16* __restrict__ w_bf16,
     uint8_t* __restrict__ w_q8_0,
     int n_cols) {
-    bf16_to_q8_0_rows_stage(blockIdx.y, blockIdx.x, threadIdx.x, w_bf16, w_q8_0, n_cols);
+    bf16_to_q8_0_rows_stage(blockIdx.x, blockIdx.y, threadIdx.x, w_bf16, w_q8_0, n_cols);
 }
 
 extern "C" __global__ __launch_bounds__(kMqaDim) void dsa_kv_write_bf16_kernel(
@@ -379,7 +410,7 @@ extern "C" __global__ __launch_bounds__(kMqaDim) void dsa_kv_write_bf16_kernel(
     dst[kMqaDim + d] = v_mqa[static_cast<size_t>(tok) * kMqaDim + d];
 }
 
-extern "C" __global__ __launch_bounds__(kMqaDim) void dsa_sparse_mqa_attn_bf16_kernel(
+extern "C" __global__ __launch_bounds__(kMtpAttnThreads) void dsa_sparse_mqa_attn_bf16_kernel(
     const __nv_bfloat16* __restrict__ q_mqa,
     const __nv_bfloat16* __restrict__ kv_cache_bf16,
     const int32_t* __restrict__ topk_indices,
@@ -493,7 +524,7 @@ void launch_bf16_to_q8_0_rows(
     cudaStream_t stream) {
     if (n_rows <= 0 || n_cols <= 0) return;
     const int nb = n_cols / 32;
-    const dim3 grid((nb + kWarps - 1) / kWarps, static_cast<unsigned int>(n_rows));
+    const dim3 grid(static_cast<unsigned int>(n_rows), (nb + kWarps - 1) / kWarps);
     bf16_to_q8_0_rows_kernel<<<grid, kThreads, 0, stream>>>(w_bf16, w_q8_0, n_cols);
 }
 
@@ -518,7 +549,7 @@ void launch_dsa_sparse_mqa_attn_bf16(
     cudaStream_t stream) {
     if (num_tokens <= 0 || topk <= 0) return;
     const dim3 grid(kMqaHeads, num_tokens);
-    dsa_sparse_mqa_attn_bf16_kernel<<<grid, kMqaDim, 0, stream>>>(q_mqa, kv_cache_bf16, topk_indices, out, topk);
+    dsa_sparse_mqa_attn_bf16_kernel<<<grid, kMtpAttnThreads, 0, stream>>>(q_mqa, kv_cache_bf16, topk_indices, out, topk);
 }
 
 void launch_argmax_f32(

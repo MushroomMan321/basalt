@@ -22,6 +22,8 @@ public:
 
     model::Result decode_window(const model::DecodeRequest& r) override;
     model::Result prefill_chunk(const model::PrefillRequest& r) override;
+    int batch_rows() const override { return kMaxWindowTokens; }
+    model::Result decode_batch(ModelSession* const* sessions, const model::DecodeRequest* reqs, int n) override;
     model::Result decode_kept(ModelSession* const* sessions, const int* kept, int n) override;
 
     int max_window() const override;
@@ -29,6 +31,8 @@ public:
 
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
+    model::Result set_logit_bias(const float* bias) override;
+    bool slot_logit_bias() const override { return true; }
     model::Result copy_logits(int row, float* out) override;
 
     /// Prefix-cache checkpoint support (GDP recurrent SSM + conv1d states across 32 M layers).

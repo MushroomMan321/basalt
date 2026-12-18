@@ -14,9 +14,9 @@ namespace basalt::models::nemochonk {
 namespace {
 
 constexpr int kStreams = 3;
-constexpr int kBlockThreads = 256;
+constexpr int kBlockThreads = 512;
 constexpr int kWarps = kBlockThreads / 32;
-constexpr int kMaxPerThread = 16;  // covers up to hidden_size = 4096 (NemoChonk uses 3072 -> 12)
+constexpr int kMaxPerThread = 8;  // covers up to hidden_size = 4096 (NemoChonk uses 3072 -> 6)
 
 __device__ __forceinline__ float sigmoid_f(float x) {
     return 1.0f / (1.0f + expf(-x));
@@ -44,13 +44,15 @@ __device__ __forceinline__ float block_reduce_sum(float v, float* smem, int tid)
     const int warp = tid >> 5;
     if (lane == 0) smem[warp] = v;
     __syncthreads();
-    float total = (tid < kWarps) ? smem[tid] : 0.0f;
     if (warp == 0) {
+        float total = (lane < kWarps) ? smem[lane] : 0.0f;
         total = warp_reduce_sum(total);
         if (lane == 0) smem[0] = total;
     }
     __syncthreads();
-    return smem[0];
+    const float out = smem[0];
+    __syncthreads();
+    return out;
 }
 
 // Compute upward power-of-2 UE8M0 scale and inverse scale matching ref-vllm wide_residual.py:88-96.
@@ -96,8 +98,9 @@ __device__ void wide_residual_write_dual_read_stage(
 
     const bool do_write = (update != nullptr);
     const bool do_extra = (extra_update != nullptr);
+    const bool do_read1 = (read_logit1 != nullptr && norm_w1 != nullptr && out1 != nullptr);
     const bool do_read2 = (read_logit2 != nullptr && norm_w2 != nullptr && out2 != nullptr);
-    const bool do_quant1 = (q1_fp8 != nullptr && scale1_ue8m0 != nullptr);
+    const bool do_quant1 = do_read1 && (q1_fp8 != nullptr && scale1_ue8m0 != nullptr);
 
     float w_fac[kStreams], r_fac[kStreams];
     float f1[kStreams], f2[kStreams];
@@ -106,7 +109,7 @@ __device__ void wide_residual_write_dual_read_stage(
         w_fac[s] = do_write ? (2.0f * sigmoid_f(write_logit[s])) : 0.0f;
         r_fac[s] = do_write ? fmaf(-max_forget, sigmoid_f(-retention_logit[s]), 1.0f) : 1.0f;
         // Exact BF16 rounding of sigmoid(read_logit) matching wide_residual.py:196.
-        f1[s] = __bfloat162float(__float2bfloat16(sigmoid_f(read_logit1[s])));
+        f1[s] = do_read1 ? __bfloat162float(__float2bfloat16(sigmoid_f(read_logit1[s]))) : 0.0f;
         f2[s] = do_read2 ? __bfloat162float(__float2bfloat16(sigmoid_f(read_logit2[s]))) : 0.0f;
     }
 
@@ -152,35 +155,37 @@ __device__ void wide_residual_write_dual_read_stage(
         ++count;
     }
 
-    const float inv_rms1 = rsqrtf(block_reduce_sum(ss1, smem, tid) / static_cast<float>(hidden_size) + eps);
-    __nv_bfloat16* dst1 = out1 + static_cast<size_t>(tok) * hidden_size;
+    if (do_read1) {
+        const float inv_rms1 = rsqrtf(block_reduce_sum(ss1, smem, tid) / static_cast<float>(hidden_size) + eps);
+        __nv_bfloat16* dst1 = out1 + static_cast<size_t>(tok) * hidden_size;
 
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
-    if (!do_quant1) {
-        int i = 0;
-        for (int d = tid; d < hidden_size; d += kBlockThreads) {
-            dst1[d] = __float2bfloat16(mix1_reg[i++] * inv_rms1 * norm_w1[d]);
-        }
-    } else {
-        // Store normed values to dst1, then quantize contiguous 32-element groups (1 warp per 32 elems).
-        int i = 0;
-        for (int d = tid; d < hidden_size; d += kBlockThreads) {
-            dst1[d] = __float2bfloat16(mix1_reg[i++] * inv_rms1 * norm_w1[d]);
-        }
-        __syncthreads();
-        const int n_groups = hidden_size / 32;
-        uint8_t* q_row = q1_fp8 + static_cast<size_t>(tok) * hidden_size;
-        uint8_t* s_row = scale1_ue8m0 + static_cast<size_t>(tok) * n_groups;
-        for (int g = warp; g < n_groups; g += kWarps) {
-            const int d = g * 32 + lane;
-            const float y = __bfloat162float(dst1[d]);
-            const float amax = warp_reduce_max(fabsf(y));
-            uint8_t e8m0 = 0;
-            float inv_s = 0.0f;
-            ue8m0_from_amax(amax, e8m0, inv_s);
-            q_row[d] = f32_to_e4m3_clamped(y * inv_s);
-            if (lane == 0) s_row[g] = e8m0;
+        const int lane = tid & 31;
+        const int warp = tid >> 5;
+        if (!do_quant1) {
+            int i = 0;
+            for (int d = tid; d < hidden_size; d += kBlockThreads) {
+                dst1[d] = __float2bfloat16(mix1_reg[i++] * inv_rms1 * norm_w1[d]);
+            }
+        } else {
+            // Store normed values to dst1, then quantize contiguous 32-element groups (1 warp per 32 elems).
+            int i = 0;
+            for (int d = tid; d < hidden_size; d += kBlockThreads) {
+                dst1[d] = __float2bfloat16(mix1_reg[i++] * inv_rms1 * norm_w1[d]);
+            }
+            __syncthreads();
+            const int n_groups = hidden_size / 32;
+            uint8_t* q_row = q1_fp8 + static_cast<size_t>(tok) * hidden_size;
+            uint8_t* s_row = scale1_ue8m0 + static_cast<size_t>(tok) * n_groups;
+            for (int g = warp; g < n_groups; g += kWarps) {
+                const int d = g * 32 + lane;
+                const float y = __bfloat162float(dst1[d]);
+                const float amax = warp_reduce_max(fabsf(y));
+                uint8_t e8m0 = 0;
+                float inv_s = 0.0f;
+                ue8m0_from_amax(amax, e8m0, inv_s);
+                q_row[d] = f32_to_e4m3_clamped(y * inv_s);
+                if (lane == 0) s_row[g] = e8m0;
+            }
         }
     }
 

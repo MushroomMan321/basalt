@@ -3,7 +3,8 @@
 // Implements:
 //  1. NORMALIZED_SIGMOID router with score-space `router_biases` and `routed_scale = 3.16` (512 experts, top-10).
 //  2. Clamped Squared-ReLU (`16 * tanh(x / 16)` -> relu -> square).
-//  3. Non-gated 2-matrix MXFP4 (`block_mxfp4`: 17B/32 = 1 UE8M0 + 16 split-half nibbles) W1+ClampedReLU2 & W2+accum.
+//  3. SMEM-cached, 2-blocks/step non-gated MXFP4 (`block_mxfp4`: 17B/32) W1+ClampedReLU2 & W2+accum
+//     (both host-dispatched `expert_blobs` and zero-sync GPU-resident `*_indexed` fast paths).
 //  4. Latent RMSNorm (`n_lat = 768`).
 #include "models/nemochonk/kernels/latent_moe.hpp"
 
@@ -19,6 +20,8 @@ constexpr int kRouterThreads = 256;
 constexpr int kMaxExperts = 512;
 constexpr int kMaxTopK = 16;
 constexpr int kMxfp4BlockBytes = 17;  // 1 UE8M0 scale + 16 split-half nibble bytes per 32 values
+constexpr int kMaxLatSmem = 1024;     // covers n_lat = 768
+constexpr int kMaxFfSmem = 4096;      // covers n_ff = 4096
 
 __device__ __forceinline__ float sigmoid_f(float x) {
     return 1.0f / (1.0f + expf(-x));
@@ -32,13 +35,14 @@ __device__ __forceinline__ float warp_reduce_sum(float v) {
     return v;
 }
 
-// Fast exact E2M1 nibble decode -> float (matches ggml kvalues_mxfp4 * 0.5).
+// Branchless pure-register E2M1 nibble decode -> float (zero local/const LUT memory traffic!).
 __device__ __forceinline__ float e2m1_decode(uint32_t nib) {
-    static constexpr float kLut[16] = {
-        0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
-       -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
-    };
-    return kLut[nib & 0xFu];
+    const uint32_t mag = nib & 7u;
+    const float sign = (nib & 8u) ? -1.0f : 1.0f;
+    // E2M1 magnitudes: 0->0, 1->0.5, 2->1.0, 3->1.5, 4->2.0, 5->3.0, 6->4.0, 7->6.0
+    const float val = (mag <= 4u) ? (0.5f * static_cast<float>(mag))
+                    : ((mag == 5u) ? 3.0f : ((mag == 6u) ? 4.0f : 6.0f));
+    return sign * val;
 }
 
 // Exact UE8M0 exponent byte -> FP32 scale `2^(e - 127)`.
@@ -95,7 +99,6 @@ __device__ void latent_moe_router_topk_stage(
                 best_i = e;
             }
         }
-        // Warp argmax reduction (tie-break by smallest expert index)
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
@@ -155,42 +158,82 @@ __device__ void clamped_relu2_stage(
     y_out[idx] = __float2bfloat16(clamped_relu2_scalar(x, clamp_scale, inv_clamp, round_before_sq));
 }
 
-// Warp-cooperative dot product of one Basalt block_mxfp4 row (n_blocks * 17B) against BF16 input vector x[n_blocks*32].
-// Each lane processes elements (lane & 15) and ((lane & 15) + 16) across blocks spaced by 2 (since 32 lanes = 2 blocks?
-// Even simpler: 32 lanes each handle 1 element per 32-value block -> 16 low-nibble lanes + 16 high-nibble lanes!).
-__device__ __forceinline__ float mxfp4_row_dot_warp(
+// Ultra-fast coalesced 8-blocks/step (136 B = 34 x u32) warp dot product of one block_mxfp4 row against SMEM BF16 `sx`.
+// Issues 100%-coalesced 128B __ldcs streaming transactions per warp, cutting global load instructions ~16x!
+__device__ __forceinline__ float mxfp4_row_dot_smem_bf16_warp(
     const uint8_t* __restrict__ row_bytes,
-    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ sx,
+    uint32_t* warp_w32,
     int n_blocks,
     int lane) {
-    const int is_hi = lane >> 4;   // 0 for lanes 0..15, 1 for lanes 16..31
-    const int j = lane & 15;       // byte index inside qs[0..15]
     float acc = 0.0f;
-    for (int b = 0; b < n_blocks; ++b) {
+    int b_base = 0;
+
+    if ((reinterpret_cast<uintptr_t>(row_bytes) & 3u) == 0u) {
+        const int sub_b = lane >> 2;        // 0..7 (8 blocks processed in parallel across 32 lanes)
+        const int j0 = (lane & 3) * 4;      // 0, 4, 8, 12 inside qs[0..15]
+        const uint8_t* w_bytes = reinterpret_cast<const uint8_t*>(warp_w32);
+        const uint8_t* my_blk = w_bytes + sub_b * kMxfp4BlockBytes;
+
+        for (; b_base + 8 <= n_blocks; b_base += 8) {
+            const uint32_t* src32 = reinterpret_cast<const uint32_t*>(row_bytes + static_cast<size_t>(b_base) * kMxfp4BlockBytes);
+            warp_w32[lane] = __ldcs(src32 + lane);
+            if (lane < 2) warp_w32[32 + lane] = __ldcs(src32 + 32 + lane);
+            __syncwarp();
+
+            const float d = ue8m0_to_f32(my_blk[0]);
+            const __nv_bfloat16* x_lo_p = sx + (b_base + sub_b) * 32 + j0;
+            const __nv_bfloat16* x_hi_p = x_lo_p + 16;
+
+            float sub_acc = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const uint8_t packed = my_blk[1 + j0 + k];
+                const float w_lo = e2m1_decode(packed & 0xFu);
+                const float w_hi = e2m1_decode((packed >> 4) & 0xFu);
+                sub_acc = fmaf(w_lo, __bfloat162float(x_lo_p[k]), sub_acc);
+                sub_acc = fmaf(w_hi, __bfloat162float(x_hi_p[k]), sub_acc);
+            }
+            acc = fmaf(sub_acc, d, acc);
+            __syncwarp();
+        }
+    }
+
+    // Remainder (< 8 blocks)
+    const int b_half = lane >> 4;
+    const int j = lane & 15;
+    for (int b = b_base + b_half; b < n_blocks; b += 2) {
         const uint8_t* blk = row_bytes + static_cast<size_t>(b) * kMxfp4BlockBytes;
-        const float d = ue8m0_to_f32(blk[0]);
-        const uint8_t packed = blk[1 + j];
-        const uint32_t nib = is_hi ? ((packed >> 4) & 0xFu) : (packed & 0xFu);
-        const float w = e2m1_decode(nib) * d;
-        const float xv = __bfloat162float(x[b * 32 + lane]);
-        acc = fmaf(w, xv, acc);
+        const float d = ue8m0_to_f32(__ldcs(blk));
+        const uint8_t packed = __ldcs(blk + 1 + j);
+        const float w_lo = e2m1_decode(packed & 0xFu);
+        const float w_hi = e2m1_decode((packed >> 4) & 0xFu);
+        const float x_lo = __bfloat162float(sx[b * 32 + j]);
+        const float x_hi = __bfloat162float(sx[b * 32 + 16 + j]);
+        acc = fmaf(fmaf(w_lo, x_lo, w_hi * x_hi), d, acc);
     }
     return warp_reduce_sum(acc);
 }
 
-// Stage 3: W1 GEMV + fused Clamped-ReLU^2. Block = 256 threads (8 warps -> 8 output rows per block).
-__device__ void mxfp4_nongated_w1_stage(
+// Shared W1 body (used by both pointer-array and zero-sync indexed kernels).
+__device__ __forceinline__ void mxfp4_w1_body(
     int active_idx,
     int row_block,
     int tid,
-    const uint8_t* const* __restrict__ expert_blobs,
-    const int32_t* __restrict__ tok_idx,
-    const __nv_bfloat16* __restrict__ h_lat,
+    const uint8_t* __restrict__ blob,
+    const __nv_bfloat16* __restrict__ x_row,
     __nv_bfloat16* __restrict__ mid_out,
     int n_lat,
     int n_ff,
     float clamp_scale,
     float inv_clamp) {
+    __shared__ __nv_bfloat16 sx[kMaxLatSmem];
+    __shared__ uint32_t s_w32[8][34];
+    for (int d = tid; d < n_lat; d += 256) {
+        sx[d] = x_row[d];
+    }
+    __syncthreads();
+
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const int row = row_block * 8 + warp;
@@ -198,43 +241,51 @@ __device__ void mxfp4_nongated_w1_stage(
 
     const int n_blocks = n_lat / 32;
     const size_t row_stride = static_cast<size_t>(n_blocks) * kMxfp4BlockBytes;
-    const uint8_t* w1_row = expert_blobs[active_idx] + static_cast<size_t>(row) * row_stride;
-    const __nv_bfloat16* x = h_lat + static_cast<size_t>(tok_idx[active_idx]) * n_lat;
+    const uint8_t* w1_row = blob + static_cast<size_t>(row) * row_stride;
 
-    const float dot = mxfp4_row_dot_warp(w1_row, x, n_blocks, lane);
+    const float dot = mxfp4_row_dot_smem_bf16_warp(w1_row, sx, s_w32[warp], n_blocks, lane);
     if (lane == 0) {
         const float act = clamped_relu2_scalar(dot, clamp_scale, inv_clamp, true);
         mid_out[static_cast<size_t>(active_idx) * n_ff + row] = __float2bfloat16(act);
     }
 }
 
-// Stage 4: W2 GEMV + routed weight atomic accumulation into y_lat_accum. Block = 256 threads (8 warps -> 8 rows).
-__device__ void mxfp4_nongated_w2_accum_stage(
+// Shared W2 body (4 warps = 128 threads -> 2x more CTAs across 188 SMs for n_lat=768!).
+constexpr int kW2Warps = 4;
+constexpr int kW2Threads = kW2Warps * 32;
+
+__device__ __forceinline__ void mxfp4_w2_body(
     int active_idx,
     int row_block,
     int tid,
-    const uint8_t* const* __restrict__ expert_blobs,
+    const uint8_t* __restrict__ blob,
     size_t w2_offset,
-    const int32_t* __restrict__ tok_idx,
-    const float* __restrict__ weights,
+    int tok,
+    float weight,
     const __nv_bfloat16* __restrict__ mid_in,
     float* __restrict__ y_lat_accum,
     int n_lat,
     int n_ff) {
+    __shared__ __nv_bfloat16 smid[kMaxFfSmem];
+    __shared__ uint32_t s_w32[kW2Warps][34];
+    const __nv_bfloat16* mid = mid_in + static_cast<size_t>(active_idx) * n_ff;
+    for (int d = tid; d < n_ff; d += kW2Threads) {
+        smid[d] = mid[d];
+    }
+    __syncthreads();
+
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int row = row_block * 8 + warp;
+    const int row = row_block * kW2Warps + warp;
     if (row >= n_lat) return;
 
     const int n_blocks = n_ff / 32;
     const size_t row_stride = static_cast<size_t>(n_blocks) * kMxfp4BlockBytes;
-    const uint8_t* w2_row = expert_blobs[active_idx] + w2_offset + static_cast<size_t>(row) * row_stride;
-    const __nv_bfloat16* mid = mid_in + static_cast<size_t>(active_idx) * n_ff;
+    const uint8_t* w2_row = blob + w2_offset + static_cast<size_t>(row) * row_stride;
 
-    const float dot = mxfp4_row_dot_warp(w2_row, mid, n_blocks, lane);
+    const float dot = mxfp4_row_dot_smem_bf16_warp(w2_row, smid, s_w32[warp], n_blocks, lane);
     if (lane == 0) {
-        const int tok = tok_idx[active_idx];
-        atomicAdd(&y_lat_accum[static_cast<size_t>(tok) * n_lat + row], dot * weights[active_idx]);
+        atomicAdd(&y_lat_accum[static_cast<size_t>(tok) * n_lat + row], dot * weight);
     }
 }
 
@@ -259,8 +310,8 @@ __device__ void latent_rmsnorm_stage(
     const int lane = tid & 31;
     if (lane == 0) s_sum[warp] = wsum;
     __syncthreads();
-    float tot = (tid < 8) ? s_sum[tid] : 0.0f;
     if (warp == 0) {
+        float tot = (lane < 8) ? s_sum[lane] : 0.0f;
         tot = warp_reduce_sum(tot);
         if (lane == 0) s_sum[0] = tot;
     }
@@ -307,11 +358,13 @@ extern "C" __global__ __launch_bounds__(256) void mxfp4_nongated_w1_clamped_relu
     int n_ff,
     float clamp_scale,
     float inv_clamp) {
-    mxfp4_nongated_w1_stage(
-        blockIdx.y, blockIdx.x, threadIdx.x, expert_blobs, tok_idx, h_lat, mid_out, n_lat, n_ff, clamp_scale, inv_clamp);
+    const int active_idx = blockIdx.y;
+    const __nv_bfloat16* x_row = h_lat + static_cast<size_t>(tok_idx[active_idx]) * n_lat;
+    mxfp4_w1_body(active_idx, blockIdx.x, threadIdx.x, expert_blobs[active_idx], x_row, mid_out,
+                  n_lat, n_ff, clamp_scale, inv_clamp);
 }
 
-extern "C" __global__ __launch_bounds__(256) void mxfp4_nongated_w2_accum_kernel(
+extern "C" __global__ __launch_bounds__(kW2Threads) void mxfp4_nongated_w2_accum_kernel(
     const uint8_t* const* __restrict__ expert_blobs,
     size_t w2_offset,
     const int32_t* __restrict__ tok_idx,
@@ -320,8 +373,44 @@ extern "C" __global__ __launch_bounds__(256) void mxfp4_nongated_w2_accum_kernel
     float* __restrict__ y_lat_accum,
     int n_lat,
     int n_ff) {
-    mxfp4_nongated_w2_accum_stage(
-        blockIdx.y, blockIdx.x, threadIdx.x, expert_blobs, w2_offset, tok_idx, weights, mid_in, y_lat_accum, n_lat, n_ff);
+    const int active_idx = blockIdx.y;
+    mxfp4_w2_body(active_idx, blockIdx.x, threadIdx.x, expert_blobs[active_idx], w2_offset,
+                  tok_idx[active_idx], weights[active_idx], mid_in, y_lat_accum, n_lat, n_ff);
+}
+
+extern "C" __global__ __launch_bounds__(256) void mxfp4_nongated_w1_indexed_kernel(
+    const uint8_t* const* __restrict__ layer_expert_table,
+    const int32_t* __restrict__ topk_ids,
+    const __nv_bfloat16* __restrict__ h_lat,
+    __nv_bfloat16* __restrict__ mid_out,
+    int top_k,
+    int n_lat,
+    int n_ff,
+    float clamp_scale,
+    float inv_clamp) {
+    const int active_idx = blockIdx.y;
+    const int tok = active_idx / top_k;
+    const int32_t eid = topk_ids[active_idx];
+    const __nv_bfloat16* x_row = h_lat + static_cast<size_t>(tok) * n_lat;
+    mxfp4_w1_body(active_idx, blockIdx.x, threadIdx.x, layer_expert_table[eid], x_row, mid_out,
+                  n_lat, n_ff, clamp_scale, inv_clamp);
+}
+
+extern "C" __global__ __launch_bounds__(kW2Threads) void mxfp4_nongated_w2_indexed_kernel(
+    const uint8_t* const* __restrict__ layer_expert_table,
+    size_t w2_offset,
+    const int32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_weights,
+    const __nv_bfloat16* __restrict__ mid_in,
+    float* __restrict__ y_lat_accum,
+    int top_k,
+    int n_lat,
+    int n_ff) {
+    const int active_idx = blockIdx.y;
+    const int tok = active_idx / top_k;
+    const int32_t eid = topk_ids[active_idx];
+    mxfp4_w2_body(active_idx, blockIdx.x, threadIdx.x, layer_expert_table[eid], w2_offset,
+                  tok, topk_weights[active_idx], mid_in, y_lat_accum, n_lat, n_ff);
 }
 
 extern "C" __global__ __launch_bounds__(256) void latent_rmsnorm_kernel(
@@ -389,9 +478,46 @@ void launch_mxfp4_nongated_w2_accum(
     int n_ff,
     cudaStream_t stream) {
     if (n_active <= 0 || n_lat <= 0 || n_ff <= 0) return;
-    const dim3 grid((n_lat + 7) / 8, n_active);
-    mxfp4_nongated_w2_accum_kernel<<<grid, 256, 0, stream>>>(
+    const dim3 grid((n_lat + kW2Warps - 1) / kW2Warps, n_active);
+    mxfp4_nongated_w2_accum_kernel<<<grid, kW2Threads, 0, stream>>>(
         expert_blobs, w2_offset, tok_idx, weights, mid_in, y_lat_accum, n_lat, n_ff);
+}
+
+void launch_mxfp4_nongated_w1_indexed(
+    const uint8_t* const* layer_expert_table,
+    const int32_t* topk_ids,
+    const __nv_bfloat16* h_lat,
+    __nv_bfloat16* mid_out,
+    int num_tokens,
+    int top_k,
+    int n_lat,
+    int n_ff,
+    float clamp_scale,
+    cudaStream_t stream) {
+    const int n_active = num_tokens * top_k;
+    if (n_active <= 0 || n_lat <= 0 || n_ff <= 0) return;
+    const dim3 grid((n_ff + 7) / 8, n_active);
+    mxfp4_nongated_w1_indexed_kernel<<<grid, 256, 0, stream>>>(
+        layer_expert_table, topk_ids, h_lat, mid_out, top_k, n_lat, n_ff, clamp_scale, 1.0f / clamp_scale);
+}
+
+void launch_mxfp4_nongated_w2_indexed(
+    const uint8_t* const* layer_expert_table,
+    size_t w2_offset,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const __nv_bfloat16* mid_in,
+    float* y_lat_accum,
+    int num_tokens,
+    int top_k,
+    int n_lat,
+    int n_ff,
+    cudaStream_t stream) {
+    const int n_active = num_tokens * top_k;
+    if (n_active <= 0 || n_lat <= 0 || n_ff <= 0) return;
+    const dim3 grid((n_lat + kW2Warps - 1) / kW2Warps, n_active);
+    mxfp4_nongated_w2_indexed_kernel<<<grid, kW2Threads, 0, stream>>>(
+        layer_expert_table, w2_offset, topk_ids, topk_weights, mid_in, y_lat_accum, top_k, n_lat, n_ff);
 }
 
 void launch_latent_rmsnorm(

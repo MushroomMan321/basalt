@@ -1,4 +1,4 @@
-// src/models/nemochonk/forward.cpp - End-to-end 40-block NemoChonk trunk + sequential MoE MTP depth-3 GPU forward pass.
+// src/models/nemochonk/forward.cpp - End-to-end 40-block NemoChonk trunk (single & batched) + sequential MoE MTP depth-3.
 #include "models/nemochonk/forward.hpp"
 
 #include "basalt/kernels/native_mmvq.hpp"
@@ -49,12 +49,36 @@ model::Result cuda_err(const char* what) {
     return {model::Status::Error, std::string("nemochonk: ") + what + ": " + cudaGetErrorString(cudaGetLastError())};
 }
 
+const uint8_t** build_all_vram_table(core::ExpertTier* tier, int layer, int n_expert, cudaStream_t stream) {
+    if (!tier || n_expert <= 0) return nullptr;
+    std::vector<const uint8_t*> ptrs(static_cast<size_t>(n_expert), nullptr);
+    for (int e = 0; e < n_expert; ++e) {
+        const core::ExpertTier::Source src = tier->locate(layer, e);
+        if (src.dev == nullptr) return nullptr;  // At least one expert is offloaded -> use ExpertTier path
+        ptrs[static_cast<size_t>(e)] = src.dev;
+    }
+    const uint8_t** d_tab = nullptr;
+    if (cudaMalloc(&d_tab, static_cast<size_t>(n_expert) * sizeof(const uint8_t*)) != cudaSuccess) return nullptr;
+    cudaMemcpyAsync(d_tab, ptrs.data(), static_cast<size_t>(n_expert) * sizeof(const uint8_t*),
+                    cudaMemcpyHostToDevice, stream);
+    return d_tab;
+}
+
 }  // namespace
 
 NemoChonkForward::NemoChonkForward(const NemoChonkModel& model) : model_(model) {}
 
 NemoChonkForward::~NemoChonkForward() {
     if (stream_) cudaStreamSynchronize(stream_);
+
+    for (auto& kv : trunk_graphs_) {
+        if (kv.second) cudaGraphExecDestroy(kv.second);
+    }
+    trunk_graphs_.clear();
+    trunk_graph_seen_.clear();
+
+    for (const uint8_t** p : d_trunk_expert_tables_) if (p) cudaFree(p);
+    if (d_mtp_expert_table_) cudaFree(d_mtp_expert_table_);
 
     for (float* p : ssm_state_) if (p) cudaFree(p);
     for (__nv_bfloat16* p : conv_state_) if (p) cudaFree(p);
@@ -81,6 +105,7 @@ NemoChonkForward::~NemoChonkForward() {
     free_dev(window_final_h_);
     free_dev(last_trunk_h_);
 
+    free_dev(gdp_in_buf_);
     free_dev(gdp_q_);
     free_dev(gdp_k_);
     free_dev(gdp_v_);
@@ -103,6 +128,7 @@ NemoChonkForward::~NemoChonkForward() {
     free_dev(idx_w_eff_);
     free_dev(idx_scores_);
     free_dev(idx_topk_);
+    free_dev(dsa_split_buf_);
 
     free_dev(dense_mid_);
     free_dev(sh_mid_);
@@ -126,6 +152,7 @@ NemoChonkForward::~NemoChonkForward() {
     free_dev(mx8_w_bf16_tmp_);
 
     free_dev(d_logits_);
+    free_dev(d_logit_bias_);
     free_dev(d_picks_);
     free_dev(d_history_);
     free_dev(mtp_eh_);
@@ -138,6 +165,9 @@ NemoChonkForward::~NemoChonkForward() {
     if (screen_scratch_) cudaFree(screen_scratch_);
     free_dev(d_draft_logit_);
 
+    if (h_tokens_) cudaFreeHost(h_tokens_);
+    if (h_slots_) cudaFreeHost(h_slots_);
+    if (h_lens_) cudaFreeHost(h_lens_);
     if (h_topk_ids_) cudaFreeHost(h_topk_ids_);
     if (h_topk_w_) cudaFreeHost(h_topk_w_);
     if (h_picks_) cudaFreeHost(h_picks_);
@@ -159,9 +189,27 @@ model::Result NemoChonkForward::init(int64_t max_context) {
 
     n_gdp_ = 0;
     n_dsa_ = 0;
+    int n_moe = 0;
     for (const BlockSpec& b : g.blocks) {
         if (b.mixer == MixerKind::Gdp) ++n_gdp_;
         else ++n_dsa_;
+        if (b.ffn == FfnKind::Moe) ++n_moe;
+    }
+
+    // Build zero-sync GPU expert pointer tables for any 100%-VRAM-resident MoE layers
+    d_trunk_expert_tables_.assign(static_cast<size_t>(n_moe), nullptr);
+    all_trunk_vram_resident_ = (n_moe > 0 && model_.tier() != nullptr);
+    if (model_.tier()) {
+        for (int m = 0; m < n_moe; ++m) {
+            d_trunk_expert_tables_[static_cast<size_t>(m)] =
+                build_all_vram_table(model_.tier(), m, g.n_expert, stream_);
+            if (d_trunk_expert_tables_[static_cast<size_t>(m)] == nullptr) {
+                all_trunk_vram_resident_ = false;
+            }
+        }
+    }
+    if (model_.draft_tier()) {
+        d_mtp_expert_table_ = build_all_vram_table(model_.draft_tier(), 0, g.n_expert, stream_);
     }
 
     const int D = g.n_embd;
@@ -194,7 +242,6 @@ model::Result NemoChonkForward::init(int64_t max_context) {
             !alloc_dev(gdp_conv_w_[static_cast<size_t>(gi)], static_cast<size_t>(gdp_d_conv_) * g.gdp_conv_k)) {
             return cuda_err("allocate GDP state/weights");
         }
-        // Concatenate q/k/v conv1d weights [3072, 4] + [9216, 4] + [4608, 4] -> [16896, 4] once
         const DevTensor* qw = model_.tensor(b, "gdp_q_conv1d.weight");
         const DevTensor* kw = model_.tensor(b, "gdp_k_conv1d.weight");
         const DevTensor* vw = model_.tensor(b, "gdp_v_conv1d.weight");
@@ -256,6 +303,8 @@ model::Result NemoChonkForward::init(int64_t max_context) {
     ok &= alloc_dev(window_final_h_, static_cast<size_t>(W) * D);
     ok &= alloc_dev(last_trunk_h_, D);
 
+    const int gdp_in_dim = gdp_d_conv_ + g.gdp_heads * g.gdp_v_dim + g.gdp_heads + g.gdp_heads * g.gdp_householder;
+    ok &= alloc_dev(gdp_in_buf_, static_cast<size_t>(C) * gdp_in_dim);
     ok &= alloc_dev(gdp_q_, static_cast<size_t>(C) * gdp_q_dim);
     ok &= alloc_dev(gdp_k_, static_cast<size_t>(C) * gdp_k_dim);
     ok &= alloc_dev(gdp_v_, static_cast<size_t>(C) * gdp_v_dim);
@@ -278,6 +327,8 @@ model::Result NemoChonkForward::init(int64_t max_context) {
     ok &= alloc_dev(idx_w_eff_, static_cast<size_t>(C) * g.dsa_heads);
     ok &= alloc_dev(idx_scores_, static_cast<size_t>(C) * static_cast<size_t>(max_context_));
     ok &= alloc_dev(idx_topk_, static_cast<size_t>(C) * static_cast<size_t>(g.dsa_topk));
+    ok &= alloc_dev(dsa_split_buf_, static_cast<size_t>(C) * static_cast<size_t>(g.n_heads) *
+                                        static_cast<size_t>(kDsaSplitK) * static_cast<size_t>(kDsaSplitRowFloats));
 
     ok &= alloc_dev(dense_mid_, static_cast<size_t>(C) * g.n_ff_dense);
     ok &= alloc_dev(sh_mid_, static_cast<size_t>(C) * n_ff_exp);
@@ -315,6 +366,9 @@ model::Result NemoChonkForward::init(int64_t max_context) {
         ok &= (cudaMalloc(&screen_scratch_, sb) == cudaSuccess);
     }
 
+    ok &= (cudaHostAlloc(&h_tokens_, static_cast<size_t>(C) * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess);
+    ok &= (cudaHostAlloc(&h_slots_, static_cast<size_t>(C) * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess);
+    ok &= (cudaHostAlloc(&h_lens_, static_cast<size_t>(C) * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess);
     ok &= (cudaHostAlloc(&h_topk_ids_, static_cast<size_t>(W) * top_k * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess);
     ok &= (cudaHostAlloc(&h_topk_w_, static_cast<size_t>(W) * top_k * sizeof(float), cudaHostAllocDefault) == cudaSuccess);
     ok &= (cudaHostAlloc(&h_picks_, static_cast<size_t>(W) * sizeof(int32_t), cudaHostAllocDefault) == cudaSuccess);
@@ -357,7 +411,12 @@ model::Result NemoChonkForward::linear_bf16_or_mxfp8(const DevTensor* w, const _
             x, CUDA_R_16BF, K,
             &beta, y, CUDA_R_16BF, N,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        if (st != CUBLAS_STATUS_SUCCESS) return {model::Status::Error, "nemochonk: cuBLAS GEMM failed on MXFP8 weight " + w->name};
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            const cudaError_t ce = cudaStreamSynchronize(stream_);
+            return {model::Status::Error,
+                    "nemochonk: cuBLAS GEMM failed (st=" + std::to_string(static_cast<int>(st)) +
+                        ", cuda=" + cudaGetErrorString(ce) + ") on MXFP8 weight " + w->name};
+        }
         return {};
     }
     if (w->type == kTypeBf16) {
@@ -368,7 +427,12 @@ model::Result NemoChonkForward::linear_bf16_or_mxfp8(const DevTensor* w, const _
             x, CUDA_R_16BF, K,
             &beta, y, CUDA_R_16BF, N,
             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-        if (st != CUBLAS_STATUS_SUCCESS) return {model::Status::Error, "nemochonk: cuBLAS GEMM failed on BF16 weight " + w->name};
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            const cudaError_t ce = cudaStreamSynchronize(stream_);
+            return {model::Status::Error,
+                    "nemochonk: cuBLAS GEMM failed (st=" + std::to_string(static_cast<int>(st)) +
+                        ", cuda=" + cudaGetErrorString(ce) + ") on BF16 weight " + w->name};
+        }
         return {};
     }
     return {model::Status::Error, "nemochonk: unsupported weight type " + std::to_string(w->type) + " for " + w->name};
@@ -388,32 +452,18 @@ model::Result NemoChonkForward::linear_bf16_to_f32(const DevTensor* w, const __n
     return {};
 }
 
-model::Result NemoChonkForward::run_dsa_layer(const std::string& prefix, int dsa_idx, bool is_mtp,
-                                              const __nv_bfloat16* h_in, __nv_bfloat16* u_out,
-                                              int T, int64_t pos) {
+model::Result NemoChonkForward::run_dsa_layer_batch(const std::string& prefix, int dsa_idx, bool is_mtp,
+                                                    const std::vector<BatchSlice>& slices,
+                                                    const __nv_bfloat16* h_in, __nv_bfloat16* u_out, int T_total,
+                                                    int override_max_seq) {
     const Geometry& g = model_.geo();
     const int D = g.n_embd;
     auto Tget = [&](const char* suf) -> const DevTensor* { return model_.tensor(prefix + suf); };
 
-    if (auto r = linear_bf16_or_mxfp8(Tget("attn_q.weight"), h_in, dsa_q_, T, g.n_heads * g.head_dim, D); !r.ok()) return r;
-    if (auto r = linear_bf16_or_mxfp8(Tget("attn_k.weight"), h_in, dsa_k_, T, g.head_dim, D); !r.ok()) return r;
-    if (auto r = linear_bf16_or_mxfp8(Tget("attn_v.weight"), h_in, dsa_v_, T, g.head_dim, D); !r.ok()) return r;
-
-    // Upload slot_mapping & seq_lens for [pos .. pos + T)
-    std::vector<int32_t> h_slots(static_cast<size_t>(T));
-    std::vector<int32_t> h_lens(static_cast<size_t>(T));
-    for (int t = 0; t < T; ++t) {
-        h_slots[static_cast<size_t>(t)] = static_cast<int32_t>(pos + t);
-        h_lens[static_cast<size_t>(t)] = static_cast<int32_t>(pos + t + 1);
-    }
-    cudaMemcpyAsync(d_slots_, h_slots.data(), static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-    cudaMemcpyAsync(d_seq_lens_, h_lens.data(), static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
-
-    if (is_mtp) {
-        launch_dsa_kv_write_bf16(dsa_k_, dsa_v_, d_slots_, mtp_kv_cache_bf16_, T, stream_);
-    } else {
-        launch_dsa_kv_write_528(dsa_k_, dsa_v_, d_slots_, dsa_kv_cache_[static_cast<size_t>(dsa_idx)], T, stream_);
-    }
+    // Batched Q/K/V + indexer projections read all DSA weights ONCE across every session in the batch!
+    if (auto r = linear_bf16_or_mxfp8(Tget("attn_q.weight"), h_in, dsa_q_, T_total, g.n_heads * g.head_dim, D); !r.ok()) return r;
+    if (auto r = linear_bf16_or_mxfp8(Tget("attn_k.weight"), h_in, dsa_k_, T_total, g.head_dim, D); !r.ok()) return r;
+    if (auto r = linear_bf16_or_mxfp8(Tget("attn_v.weight"), h_in, dsa_v_, T_total, g.head_dim, D); !r.ok()) return r;
 
     const DevTensor* iq_w = Tget("idx_q_norm.weight");
     const DevTensor* iq_b = Tget("idx_q_norm.bias");
@@ -422,33 +472,90 @@ model::Result NemoChonkForward::run_dsa_layer(const std::string& prefix, int dsa
     if (!iq_w || !iq_b || !ik_w || !ik_b) return {model::Status::Error, "nemochonk: missing DSA indexer norms in " + prefix};
 
     launch_layernorm_bf16(h_in, static_cast<const float*>(iq_w->ptr), static_cast<const float*>(iq_b->ptr),
-                          idx_q_normed_, T, D, g.dsa_norm_eps, stream_);
-    if (auto r = linear_bf16_or_mxfp8(Tget("idx_wq_b.weight"), idx_q_normed_, idx_q_, T, g.dsa_heads * g.dsa_dim, D); !r.ok()) return r;
-    if (auto r = linear_bf16_or_mxfp8(Tget("idx_wk.weight"), h_in, idx_k_, T, g.dsa_dim, D); !r.ok()) return r;
-    if (auto r = linear_bf16_or_mxfp8(Tget("idx_weights_proj.weight"), h_in, idx_w_, T, g.dsa_heads, D); !r.ok()) return r;
+                          idx_q_normed_, T_total, D, g.dsa_norm_eps, stream_);
+    if (auto r = linear_bf16_or_mxfp8(Tget("idx_wq_b.weight"), idx_q_normed_, idx_q_, T_total, g.dsa_heads * g.dsa_dim, D); !r.ok()) return r;
+    if (auto r = linear_bf16_or_mxfp8(Tget("idx_wk.weight"), h_in, idx_k_, T_total, g.dsa_dim, D); !r.ok()) return r;
+    if (auto r = linear_bf16_or_mxfp8(Tget("idx_weights_proj.weight"), h_in, idx_w_, T_total, g.dsa_heads, D); !r.ok()) return r;
 
-    uint8_t* idx_k_cache = is_mtp ? mtp_idx_k_cache_ : dsa_idx_k_cache_[static_cast<size_t>(dsa_idx)];
-    launch_dsa_indexer_prep_cache(
-        idx_q_, idx_k_, idx_w_,
-        static_cast<const float*>(ik_w->ptr), static_cast<const float*>(ik_b->ptr),
-        d_slots_, idx_q_fp8_, idx_w_eff_, idx_k_cache,
-        T, g.dsa_norm_eps, kDsaAmaxFloor, stream_);
-
-    if (u_out == nullptr) return {};  // KV-only prefill update for MTP
-
-    const int max_seq = static_cast<int>(pos + T);
-    launch_dsa_indexer_score(idx_q_fp8_, idx_w_eff_, idx_k_cache, d_seq_lens_, idx_scores_, T, max_seq, stream_);
-    launch_dsa_indexer_topk(idx_scores_, d_seq_lens_, idx_topk_, T, max_seq, g.dsa_topk, stream_);
-
+    // MTP calls run_dsa_layer_batch directly, so upload slots/lens here; trunk uploads them ONCE before block 0.
+    int row_off = 0;
     if (is_mtp) {
-        launch_dsa_sparse_mqa_attn_bf16(dsa_q_, mtp_kv_cache_bf16_, idx_topk_, dsa_attn_out_, T, g.dsa_topk, stream_);
-    } else {
-        launch_dsa_sparse_mqa_attn(dsa_q_, dsa_kv_cache_[static_cast<size_t>(dsa_idx)], idx_topk_, dsa_attn_out_, T, g.dsa_topk, stream_);
+        for (const BatchSlice& sl : slices) {
+            for (int t = 0; t < sl.n_tokens; ++t) {
+                h_slots_[row_off + t] = static_cast<int32_t>(sl.pos + t);
+                h_lens_[row_off + t] = static_cast<int32_t>(sl.pos + t + 1);
+            }
+            row_off += sl.n_tokens;
+        }
+        cudaMemcpyAsync(d_slots_, h_slots_, static_cast<size_t>(T_total) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        cudaMemcpyAsync(d_seq_lens_, h_lens_, static_cast<size_t>(T_total) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
     }
-    return linear_bf16_or_mxfp8(Tget("attn_output.weight"), dsa_attn_out_, u_out, T, D, g.n_heads * g.head_dim);
+
+    // Per-session cache write + sparse indexer + sparse MQA attention
+    row_off = 0;
+    for (const BatchSlice& sl : slices) {
+        const int Ts = sl.n_tokens;
+        NemoChonkForward* own = sl.owner;
+        if (is_mtp) {
+            launch_dsa_kv_write_bf16(
+                dsa_k_ + static_cast<size_t>(row_off) * g.head_dim,
+                dsa_v_ + static_cast<size_t>(row_off) * g.head_dim,
+                d_slots_ + row_off, own->mtp_kv_cache_bf16_, Ts, stream_);
+        } else {
+            launch_dsa_kv_write_528(
+                dsa_k_ + static_cast<size_t>(row_off) * g.head_dim,
+                dsa_v_ + static_cast<size_t>(row_off) * g.head_dim,
+                d_slots_ + row_off, own->dsa_kv_cache_[static_cast<size_t>(dsa_idx)], Ts, stream_);
+        }
+
+        uint8_t* idx_k_cache = is_mtp ? own->mtp_idx_k_cache_ : own->dsa_idx_k_cache_[static_cast<size_t>(dsa_idx)];
+        launch_dsa_indexer_prep_cache(
+            idx_q_ + static_cast<size_t>(row_off) * (g.dsa_heads * g.dsa_dim),
+            idx_k_ + static_cast<size_t>(row_off) * g.dsa_dim,
+            idx_w_ + static_cast<size_t>(row_off) * g.dsa_heads,
+            static_cast<const float*>(ik_w->ptr), static_cast<const float*>(ik_b->ptr),
+            d_slots_ + row_off,
+            idx_q_fp8_ + static_cast<size_t>(row_off) * (g.dsa_heads * g.dsa_dim),
+            idx_w_eff_ + static_cast<size_t>(row_off) * g.dsa_heads,
+            idx_k_cache, Ts, g.dsa_norm_eps, kDsaAmaxFloor, stream_);
+
+        if (u_out != nullptr) {
+            const int max_seq = (override_max_seq > 0) ? override_max_seq : static_cast<int>(sl.pos + Ts);
+            if (max_seq > g.dsa_topk) {
+                launch_dsa_indexer_score(
+                    idx_q_fp8_ + static_cast<size_t>(row_off) * (g.dsa_heads * g.dsa_dim),
+                    idx_w_eff_ + static_cast<size_t>(row_off) * g.dsa_heads,
+                    idx_k_cache, d_seq_lens_ + row_off, idx_scores_, Ts, max_seq, stream_);
+            }
+            launch_dsa_indexer_topk(
+                idx_scores_, d_seq_lens_ + row_off,
+                idx_topk_ + static_cast<size_t>(row_off) * g.dsa_topk, Ts, max_seq, g.dsa_topk, stream_);
+
+            if (is_mtp) {
+                launch_dsa_sparse_mqa_attn_bf16(
+                    dsa_q_ + static_cast<size_t>(row_off) * (g.n_heads * g.head_dim),
+                    own->mtp_kv_cache_bf16_,
+                    idx_topk_ + static_cast<size_t>(row_off) * g.dsa_topk,
+                    dsa_attn_out_ + static_cast<size_t>(row_off) * (g.n_heads * g.head_dim),
+                    Ts, g.dsa_topk, stream_);
+            } else {
+                launch_dsa_sparse_mqa_attn(
+                    dsa_q_ + static_cast<size_t>(row_off) * (g.n_heads * g.head_dim),
+                    own->dsa_kv_cache_[static_cast<size_t>(dsa_idx)],
+                    idx_topk_ + static_cast<size_t>(row_off) * g.dsa_topk,
+                    dsa_attn_out_ + static_cast<size_t>(row_off) * (g.n_heads * g.head_dim),
+                    Ts, g.dsa_topk, stream_, dsa_split_buf_);
+            }
+        }
+        row_off += Ts;
+    }
+
+    if (u_out == nullptr) return {};
+    return linear_bf16_or_mxfp8(Tget("attn_output.weight"), dsa_attn_out_, u_out, T_total, D, g.n_heads * g.head_dim);
 }
 
 model::Result NemoChonkForward::start_moe_routed(const std::string& prefix, int moe_idx, core::ExpertTier* tier,
+                                                 const uint8_t* const* d_expert_table,
                                                  const __nv_bfloat16* h_sc, int T, MoeDispatch& d) {
     const Geometry& g = model_.geo();
     const int D = g.n_embd;
@@ -460,6 +567,7 @@ model::Result NemoChonkForward::start_moe_routed(const std::string& prefix, int 
     d.launched = true;
     d.moe_idx = moe_idx;
     d.tier = tier;
+    d.d_expert_table = d_expert_table;
 
     // 1. Score-space NORMALIZED_SIGMOID + router_biases routing
     if (auto r = linear_bf16_to_f32(Tget("ffn_gate_inp.weight"), h_sc, router_logits_, T, g.n_expert, D); !r.ok()) return r;
@@ -469,17 +577,25 @@ model::Result NemoChonkForward::start_moe_routed(const std::string& prefix, int 
         router_logits_, static_cast<const float*>(bias_t->ptr),
         d_topk_ids_, d_topk_w_, T, g.n_expert, top_k, g.routed_scale, stream_);
 
-    // 2. Latent down-projection [T, 3072] -> [T, 768] BF16 + FP32 staging for CPU expert pool
+    // 2. Latent down-projection [T, 3072] -> [T, 768] BF16
     if (auto r = linear_bf16_or_mxfp8(Tget("ffn_routed_down.weight"), h_sc, h_lat_, T, n_lat, D); !r.ok()) return r;
-    launch_bf16_to_f32(h_lat_, h_lat_f32_, static_cast<int64_t>(T) * n_lat, stream_);
 
+    // FAST ZERO-SYNC PATH: 100% of this layer's experts are resident in VRAM!
+    // Zero D2H, zero cudaStreamSynchronize, zero host lookup, zero H2D!
+    if (d_expert_table != nullptr) {
+        d.all_vram_fast = true;
+        resident_lookups_ += static_cast<int64_t>(T) * top_k;
+        return {};
+    }
+
+    // 4-TIER OFFLOAD PATH: stage h_lat -> pinned host, lookup in ExpertTier, launch async CPU pool behind mixer!
+    launch_bf16_to_f32(h_lat_, h_lat_f32_, static_cast<int64_t>(T) * n_lat, stream_);
     const size_t tk_n = static_cast<size_t>(T) * static_cast<size_t>(top_k);
     cudaMemcpyAsync(h_topk_ids_, d_topk_ids_, tk_n * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(h_topk_w_, d_topk_w_, tk_n * sizeof(float), cudaMemcpyDeviceToHost, stream_);
     cudaMemcpyAsync(model_.host_act(), h_lat_f32_, static_cast<size_t>(T) * n_lat * sizeof(float), cudaMemcpyDeviceToHost, stream_);
     if (cudaStreamSynchronize(stream_) != cudaSuccess) return cuda_err("sync router/latent D2H");
 
-    // 3. Deduplicate unique expert IDs and build CSR row mapping
     std::vector<int32_t> uniq_ids;
     std::unordered_map<int32_t, int> id_to_u;
     std::vector<std::vector<int>> u_entries;
@@ -510,14 +626,12 @@ model::Result NemoChonkForward::start_moe_routed(const std::string& prefix, int 
     }
     row_starts[uniq_ids.size()] = static_cast<int>(row_tok.size());
 
-    // 4. Lookup in 4-tier ExpertTier (VRAM LRU + PCIe bus fetch + pinned RAM + file reads)
     std::string err;
     if (!tier->lookup(moe_idx, uniq_ids.data(), static_cast<int>(uniq_ids.size()), d.lk, err)) {
         return {model::Status::Error, "nemochonk: ExpertTier lookup: " + err};
     }
     tier->fetch_rows(moe_idx, d.lk, row_starts.data());
 
-    // Partition entries into GPU (VRAM resident or bus-fetched) vs CPU (RAM / file-backed)
     d.h_gpu_blobs.clear();
     d.h_gpu_tok.clear();
     d.h_gpu_w.clear();
@@ -546,7 +660,6 @@ model::Result NemoChonkForward::start_moe_routed(const std::string& prefix, int 
     d.n_gpu = static_cast<int>(d.h_gpu_blobs.size());
     d.n_cpu = static_cast<int>(d.h_cpu_tok.size());
 
-    // 5. Launch non-reading CPU experts asynchronously NOW (overlaps behind GPU mixer when shortcut_moe_overlap=true!)
     tier->start_cpu_rows(moe_idx, model_.host_act(), d.lk, row_starts.data(), row_tok.data(), row_out.data(),
                          model_.host_rows(), /*reading=*/false);
     if (has_reading) {
@@ -565,9 +678,11 @@ model::Result NemoChonkForward::finish_moe_routed(const std::string& prefix, con
     const int D = g.n_embd;
     const int n_lat = g.n_latent;
     const int n_ff_exp = g.n_ff_exp;
+    const int top_k = g.n_expert_used;
+    const size_t w2_offset = static_cast<size_t>(n_ff_exp) * static_cast<size_t>(n_lat / 32) * 17u;
     auto Tget = [&](const char* suf) -> const DevTensor* { return model_.tensor(prefix + suf); };
 
-    // 1. Shared expert (reads post-mixer `h_ffn`) runs on GPU while CPU experts continue in parallel!
+    // 1. Shared expert (reads post-mixer `h_ffn`)
     if (auto r = linear_bf16_or_mxfp8(Tget("ffn_w1_shexp.weight"), h_ffn, sh_mid_, T, n_ff_exp, D); !r.ok()) return r;
     launch_clamped_relu2(sh_mid_, sh_mid_, static_cast<int64_t>(T) * n_ff_exp, g.clamped_relu2_limit,
                          /*round_before_sq=*/false, stream_);
@@ -576,43 +691,47 @@ model::Result NemoChonkForward::finish_moe_routed(const std::string& prefix, con
     // 2. Zero latent accumulator [T, 768]
     cudaMemsetAsync(y_lat_accum_, 0, static_cast<size_t>(T) * n_lat * sizeof(float), stream_);
 
-    // 3. GPU-resident & bus-fetched non-gated MXFP4 experts (w1 + Clamped-ReLU^2 -> w2 weighted accum)
-    if (d.n_gpu > 0) {
-        d.tier->await_fetch(stream_);
-        cudaMemcpyAsync(d_gpu_blobs_, d.h_gpu_blobs.data(), static_cast<size_t>(d.n_gpu) * sizeof(const uint8_t*),
-                        cudaMemcpyHostToDevice, stream_);
-        cudaMemcpyAsync(d_gpu_tok_, d.h_gpu_tok.data(), static_cast<size_t>(d.n_gpu) * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream_);
-        cudaMemcpyAsync(d_gpu_w_, d.h_gpu_w.data(), static_cast<size_t>(d.n_gpu) * sizeof(float),
-                        cudaMemcpyHostToDevice, stream_);
+    if (d.all_vram_fast) {
+        // ZERO-SYNC 100%-VRAM-RESIDENT PATH: index `d_expert_table[topk_ids]` directly on GPU!
+        launch_mxfp4_nongated_w1_indexed(
+            d.d_expert_table, d_topk_ids_, h_lat_, moe_mid_, T, top_k, n_lat, n_ff_exp, g.clamped_relu2_limit, stream_);
+        launch_mxfp4_nongated_w2_indexed(
+            d.d_expert_table, w2_offset, d_topk_ids_, d_topk_w_, moe_mid_, y_lat_accum_, T, top_k, n_lat, n_ff_exp, stream_);
+    } else {
+        if (d.n_gpu > 0) {
+            d.tier->await_fetch(stream_);
+            cudaMemcpyAsync(d_gpu_blobs_, d.h_gpu_blobs.data(), static_cast<size_t>(d.n_gpu) * sizeof(const uint8_t*),
+                            cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(d_gpu_tok_, d.h_gpu_tok.data(), static_cast<size_t>(d.n_gpu) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(d_gpu_w_, d.h_gpu_w.data(), static_cast<size_t>(d.n_gpu) * sizeof(float),
+                            cudaMemcpyHostToDevice, stream_);
 
-        const size_t w2_offset = static_cast<size_t>(n_ff_exp) * static_cast<size_t>(n_lat / 32) * 17u;
-        launch_mxfp4_nongated_w1_clamped_relu2(
-            d_gpu_blobs_, d_gpu_tok_, h_lat_, moe_mid_, d.n_gpu, n_lat, n_ff_exp, g.clamped_relu2_limit, stream_);
-        launch_mxfp4_nongated_w2_accum(
-            d_gpu_blobs_, w2_offset, d_gpu_tok_, d_gpu_w_, moe_mid_, y_lat_accum_, d.n_gpu, n_lat, n_ff_exp, stream_);
-        d.tier->release_fetch(stream_);
+            launch_mxfp4_nongated_w1_clamped_relu2(
+                d_gpu_blobs_, d_gpu_tok_, h_lat_, moe_mid_, d.n_gpu, n_lat, n_ff_exp, g.clamped_relu2_limit, stream_);
+            launch_mxfp4_nongated_w2_accum(
+                d_gpu_blobs_, w2_offset, d_gpu_tok_, d_gpu_w_, moe_mid_, y_lat_accum_, d.n_gpu, n_lat, n_ff_exp, stream_);
+            d.tier->release_fetch(stream_);
+        }
+
+        d.tier->finish_cpu();
+        if (d.n_cpu > 0) {
+            cudaMemcpyAsync(d_cpu_tok_, d.h_cpu_tok.data(), static_cast<size_t>(d.n_cpu) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(d_cpu_row_, d.h_cpu_row.data(), static_cast<size_t>(d.n_cpu) * sizeof(int32_t),
+                            cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(d_cpu_w_, d.h_cpu_w.data(), static_cast<size_t>(d.n_cpu) * sizeof(float),
+                            cudaMemcpyHostToDevice, stream_);
+            launch_cpu_rows_weighted_accum(
+                model_.host_rows_dev(), d_cpu_tok_, d_cpu_row_, d_cpu_w_, y_lat_accum_, d.n_cpu, n_lat, stream_);
+        }
+
+        d.tier->promote(d.moe_idx, d.lk);
+        d.tier->mark_gap(stream_);
+        d.tier->pump(-1, 2);
     }
 
-    // 4. Join CPU pool (often already finished behind mixer + shared expert!) and accumulate mapped rows
-    d.tier->finish_cpu();
-    if (d.n_cpu > 0) {
-        cudaMemcpyAsync(d_cpu_tok_, d.h_cpu_tok.data(), static_cast<size_t>(d.n_cpu) * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream_);
-        cudaMemcpyAsync(d_cpu_row_, d.h_cpu_row.data(), static_cast<size_t>(d.n_cpu) * sizeof(int32_t),
-                        cudaMemcpyHostToDevice, stream_);
-        cudaMemcpyAsync(d_cpu_w_, d.h_cpu_w.data(), static_cast<size_t>(d.n_cpu) * sizeof(float),
-                        cudaMemcpyHostToDevice, stream_);
-        launch_cpu_rows_weighted_accum(
-            model_.host_rows_dev(), d_cpu_tok_, d_cpu_row_, d_cpu_w_, y_lat_accum_, d.n_cpu, n_lat, stream_);
-    }
-
-    // 5. Promote hot misses & pump background copies
-    d.tier->promote(d.moe_idx, d.lk);
-    d.tier->mark_gap(stream_);
-    d.tier->pump(-1, 2);
-
-    // 6. Latent RMSNorm -> up-projection [T, 768] -> [T, 3072]
+    // Latent RMSNorm -> up-projection [T, 768] -> [T, 3072]
     const DevTensor* lnorm = Tget("ffn_latent_norm.weight");
     if (!lnorm || !lnorm->ptr) return {model::Status::Error, "nemochonk: missing ffn_latent_norm in " + prefix};
     launch_latent_rmsnorm(y_lat_accum_, static_cast<const float*>(lnorm->ptr), y_lat_normed_, T, n_lat, g.norm_eps, stream_);
@@ -620,13 +739,15 @@ model::Result NemoChonkForward::finish_moe_routed(const std::string& prefix, con
 }
 
 model::Result NemoChonkForward::run_moe_chunked(const std::string& prefix, int moe_idx, core::ExpertTier* tier,
+                                                const uint8_t* const* d_expert_table,
                                                 const __nv_bfloat16* h_sc, const __nv_bfloat16* h_ffn,
                                                 __nv_bfloat16* u_routed, __nv_bfloat16* u_shared, int T) {
     const int D = model_.geo().n_embd;
     for (int off = 0; off < T; off += kMaxWindowTokens) {
         const int cur = std::min(kMaxWindowTokens, T - off);
         MoeDispatch d;
-        if (auto r = start_moe_routed(prefix, moe_idx, tier, h_sc + static_cast<size_t>(off) * D, cur, d); !r.ok()) return r;
+        if (auto r = start_moe_routed(prefix, moe_idx, tier, d_expert_table,
+                                      h_sc + static_cast<size_t>(off) * D, cur, d); !r.ok()) return r;
         if (auto r = finish_moe_routed(prefix, h_ffn + static_cast<size_t>(off) * D,
                                        u_routed + static_cast<size_t>(off) * D,
                                        u_shared + static_cast<size_t>(off) * D, cur, d); !r.ok()) return r;
@@ -648,7 +769,8 @@ model::Result NemoChonkForward::advance_mtp_kv(const int32_t* next_tokens, const
 
     for (int off = 0; off < count; off += kPrefillChunk) {
         const int cur = std::min(kPrefillChunk, count - off);
-        cudaMemcpyAsync(d_tokens_, next_tokens + off, static_cast<size_t>(cur) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        std::memcpy(h_tokens_, next_tokens + off, static_cast<size_t>(cur) * sizeof(int32_t));
+        cudaMemcpyAsync(d_tokens_, h_tokens_, static_cast<size_t>(cur) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
         launch_mtp_megatron_concat_norm(
             d_tokens_, static_cast<const __nv_bfloat16*>(emb->ptr),
             h_prev + static_cast<size_t>(off) * D,
@@ -656,7 +778,8 @@ model::Result NemoChonkForward::advance_mtp_kv(const int32_t* next_tokens, const
             mtp_eh_, cur, D, g.norm_eps, stream_);
         if (auto r = linear_bf16_or_mxfp8(lin, mtp_eh_, mtp_x0_, cur, D, 2 * D); !r.ok()) return r;
         launch_rmsnorm_bf16(mtp_x0_, static_cast<const float*>(an->ptr), h_mixer_, cur, D, g.norm_eps, stream_);
-        if (auto r = run_dsa_layer("mtp.0.", 0, /*is_mtp=*/true, h_mixer_, nullptr, cur, start_mtp_pos + off); !r.ok()) return r;
+        std::vector<BatchSlice> single = {{this, next_tokens + off, cur, start_mtp_pos + off, false}};
+        if (auto r = run_dsa_layer_batch("mtp.0.", 0, /*is_mtp=*/true, single, h_mixer_, nullptr, cur); !r.ok()) return r;
     }
     mtp_kv_pos_ = start_mtp_pos + count;
     return {};
@@ -664,21 +787,12 @@ model::Result NemoChonkForward::advance_mtp_kv(const int32_t* next_tokens, const
 
 model::Result NemoChonkForward::run_trunk(const int32_t* tokens, int n_tokens, int64_t pos,
                                           bool compute_logits, bool save_gdp_snapshots) {
-    if (!initialized_) return {model::Status::Error, "nemochonk: forward not initialized"};
-    if (n_tokens <= 0) return {};
-    if (n_tokens > kPrefillChunk) return {model::Status::Error, "nemochonk: chunk exceeds kPrefillChunk"};
-    if (pos + n_tokens > max_context_) return {model::Status::Refused, "nemochonk: context limit exceeded"};
+    std::vector<BatchSlice> single = {{this, tokens, n_tokens, pos, save_gdp_snapshots}};
+    return run_trunk_batch(single, compute_logits);
+}
 
-    if (pos == 0) {
-        reset();
-    } else if (last_window_n_ > 0) {
-        const int auto_kept = static_cast<int>(pos - last_window_pos_);
-        if (auto_kept >= 1 && auto_kept <= last_window_n_) {
-            if (auto r = commit_window(auto_kept); !r.ok()) return r;
-        }
-    }
-    if (model_.tier()) model_.tier()->begin_token(n_tokens);
-
+model::Result NemoChonkForward::emit_trunk_kernels(const std::vector<BatchSlice>& slices, int n_tokens,
+                                                   bool compute_logits, int seq_bucket) {
     const Geometry& g = model_.geo();
     const int D = g.n_embd;
     const int gdp_q_dim = g.gdp_heads * g.gdp_k_dim;
@@ -686,13 +800,17 @@ model::Result NemoChonkForward::run_trunk(const int32_t* tokens, int n_tokens, i
     const int gdp_v_dim = g.gdp_heads * g.gdp_householder * g.gdp_v_dim;
     const bool use_overlap = model_.config().shortcut_moe_overlap && n_tokens <= kMaxWindowTokens && model_.tier() != nullptr;
 
-    // 1. Upload tokens & tile 3-stream wide_residual
-    cudaMemcpyAsync(d_tokens_, tokens, static_cast<size_t>(n_tokens) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    // 1. 3-stream wide_residual tile (d_tokens_, d_slots_, d_seq_lens_ already uploaded!)
     const DevTensor* emb = model_.tensor("token_embd.weight");
     if (!emb || !emb->ptr) return {model::Status::Error, "nemochonk: missing token_embd.weight"};
     launch_embed_tile_wide(d_tokens_, static_cast<const __nv_bfloat16*>(emb->ptr), wide_streams_, n_tokens, D, g.wide_streams, stream_);
 
-    // 2. Run all 40 logical hybrid blocks
+    // 2. All 40 logical hybrid blocks (shared weights read ONCE; FFN write fused into next block's dual read!)
+    const __nv_bfloat16* pend_u = nullptr;
+    const __nv_bfloat16* pend_extra = nullptr;
+    const float* pend_wl = nullptr;
+    const float* pend_ret = nullptr;
+
     int gi = 0;
     int di = 0;
     for (int b = 0; b < g.n_blocks; ++b) {
@@ -700,72 +818,132 @@ model::Result NemoChonkForward::run_trunk(const int32_t* tokens, int n_tokens, i
         const std::string pfx = "blk." + std::to_string(b) + ".";
         auto Tget = [&](const char* suf) -> const DevTensor* { return model_.tensor(pfx + suf); };
 
-        // Step A: Dual read from pre-mixer wide_streams (mixer input + optional shortcut_moe_pos1 input)
+        // Step A: Fused (pending previous block write) + dual read (mixer input + optional shortcut_moe_pos1 input)
         const DevTensor* arl = Tget("wr_attn.read_logit");
         const DevTensor* anw = Tget("attn_norm.weight");
         const DevTensor* srl = (bs.ffn == FfnKind::Moe) ? Tget("wr_sc.read_logit") : nullptr;
         const DevTensor* snw = (bs.ffn == FfnKind::Moe) ? Tget("sc_norm.weight") : nullptr;
         launch_wide_residual_write_dual_read(
-            wide_streams_, nullptr, nullptr, nullptr, nullptr, g.max_forget,
+            wide_streams_, pend_u, pend_extra, pend_wl, pend_ret, g.max_forget,
             static_cast<const float*>(arl->ptr), static_cast<const float*>(anw->ptr), h_mixer_,
             nullptr, nullptr,
             srl ? static_cast<const float*>(srl->ptr) : nullptr,
             snw ? static_cast<const float*>(snw->ptr) : nullptr,
             srl ? h_sc_ : nullptr,
             n_tokens, D, g.norm_eps, stream_);
+        pend_u = nullptr;
+        pend_extra = nullptr;
+        pend_wl = nullptr;
+        pend_ret = nullptr;
 
-        // Step B: Async shortcut_moe_pos1 early dispatch BEFORE GPU mixer!
+        // Step B: Async shortcut_moe_pos1 early dispatch BEFORE GPU mixer (overlaps CPU offload; zero-sync when 100% VRAM)
         MoeDispatch moe_disp;
         if (bs.ffn == FfnKind::Moe && use_overlap) {
             const int moe_idx = model_.moe_tier_index(b);
-            if (auto r = start_moe_routed(pfx, moe_idx, model_.tier(), h_sc_, n_tokens, moe_disp); !r.ok()) return r;
+            const uint8_t* const* d_tab = d_trunk_expert_tables_[static_cast<size_t>(moe_idx)];
+            if (auto r = start_moe_routed(pfx, moe_idx, model_.tier(), d_tab, h_sc_, n_tokens, moe_disp); !r.ok()) return r;
         }
 
         // Step C: Mixer (GDP rank-3 or DSA sparse MQA)
         if (bs.mixer == MixerKind::Gdp) {
-            if (auto r = linear_bf16_or_mxfp8(Tget("gdp_q.weight"), h_mixer_, gdp_q_, n_tokens, gdp_q_dim, D); !r.ok()) return r;
-            if (auto r = linear_bf16_or_mxfp8(Tget("gdp_k.weight"), h_mixer_, gdp_k_, n_tokens, gdp_k_dim, D); !r.ok()) return r;
-            if (auto r = linear_bf16_or_mxfp8(Tget("gdp_v.weight"), h_mixer_, gdp_v_, n_tokens, gdp_v_dim, D); !r.ok()) return r;
-            const size_t dpitch = static_cast<size_t>(gdp_d_conv_) * sizeof(__nv_bfloat16);
-            cudaMemcpy2DAsync(gdp_qkv_, dpitch, gdp_q_, gdp_q_dim * sizeof(__nv_bfloat16),
-                              gdp_q_dim * sizeof(__nv_bfloat16), n_tokens, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpy2DAsync(gdp_qkv_ + gdp_q_dim, dpitch, gdp_k_, gdp_k_dim * sizeof(__nv_bfloat16),
-                              gdp_k_dim * sizeof(__nv_bfloat16), n_tokens, cudaMemcpyDeviceToDevice, stream_);
-            cudaMemcpy2DAsync(gdp_qkv_ + gdp_q_dim + gdp_k_dim, dpitch, gdp_v_, gdp_v_dim * sizeof(__nv_bfloat16),
-                              gdp_v_dim * sizeof(__nv_bfloat16), n_tokens, cudaMemcpyDeviceToDevice, stream_);
+            const int z_dim = g.gdp_heads * g.gdp_v_dim;
+            const int dec_dim = g.gdp_heads;
+            const int beta_dim = g.gdp_heads * g.gdp_householder;
+            const int gdp_in_dim = gdp_d_conv_ + z_dim + dec_dim + beta_dim;
+            const DevTensor* fused_in = Tget("gdp_in.weight");
 
-            if (auto r = linear_bf16_or_mxfp8(Tget("gdp_gate.weight"), h_mixer_, gdp_z_, n_tokens, g.gdp_heads * g.gdp_v_dim, D); !r.ok()) return r;
-            if (auto r = linear_bf16_or_mxfp8(Tget("gdp_decay.weight"), h_mixer_, gdp_decay_, n_tokens, g.gdp_heads, D); !r.ok()) return r;
-            if (auto r = linear_bf16_or_mxfp8(Tget("gdp_beta.weight"), h_mixer_, gdp_beta_, n_tokens, g.gdp_heads * g.gdp_householder, D); !r.ok()) return r;
+            const __nv_bfloat16* qkv_in = gdp_qkv_;
+            const __nv_bfloat16* z_in = gdp_z_;
+            const __nv_bfloat16* dec_in = gdp_decay_;
+            const __nv_bfloat16* beta_in = gdp_beta_;
 
-            const bool snaps = save_gdp_snapshots && n_tokens <= kGdpRollbackSlots;
-            launch_gdp_conv1d_silu(
-                gdp_qkv_, gdp_conv_w_[static_cast<size_t>(gi)],
-                conv_state_[static_cast<size_t>(gi)], snaps ? conv_snap_[static_cast<size_t>(gi)] : nullptr,
-                gdp_qkv_silu_, n_tokens, gdp_d_conv_, stream_);
-            launch_gdp_rank3_step(
-                gdp_qkv_silu_, gdp_z_, gdp_decay_, gdp_beta_,
-                static_cast<const float*>(Tget("gdp_a_log")->ptr),
-                static_cast<const float*>(Tget("gdp_dt_bias")->ptr),
-                static_cast<const float*>(Tget("gdp_o_norm.weight")->ptr),
-                ssm_state_[static_cast<size_t>(gi)], snaps ? ssm_snap_[static_cast<size_t>(gi)] : nullptr,
-                gdp_out_, n_tokens, g.gdp_heads, g.norm_eps, stream_);
-            if (auto r = linear_bf16_or_mxfp8(Tget("gdp_o.weight"), gdp_out_, u_mixer_, n_tokens, D, g.gdp_heads * g.gdp_v_dim); !r.ok()) return r;
+            if (fused_in != nullptr) {
+                // Single fused [18528, 3072] BF16 GEMV/GEMM (6x fewer cuBLAS launches!)
+                if (auto r = linear_bf16_or_mxfp8(fused_in, h_mixer_, gdp_in_buf_, n_tokens, gdp_in_dim, D); !r.ok()) return r;
+                if (n_tokens == 1) {
+                    qkv_in = gdp_in_buf_;
+                    z_in = gdp_in_buf_ + gdp_d_conv_;
+                    dec_in = gdp_in_buf_ + gdp_d_conv_ + z_dim;
+                    beta_in = gdp_in_buf_ + gdp_d_conv_ + z_dim + dec_dim;
+                } else {
+                    const size_t spitch = static_cast<size_t>(gdp_in_dim) * sizeof(__nv_bfloat16);
+                    cudaMemcpy2DAsync(gdp_qkv_, gdp_d_conv_ * sizeof(__nv_bfloat16), gdp_in_buf_, spitch,
+                                      gdp_d_conv_ * sizeof(__nv_bfloat16), n_tokens, cudaMemcpyDeviceToDevice, stream_);
+                    cudaMemcpy2DAsync(gdp_z_, z_dim * sizeof(__nv_bfloat16), gdp_in_buf_ + gdp_d_conv_, spitch,
+                                      z_dim * sizeof(__nv_bfloat16), n_tokens, cudaMemcpyDeviceToDevice, stream_);
+                    cudaMemcpy2DAsync(gdp_decay_, dec_dim * sizeof(__nv_bfloat16), gdp_in_buf_ + gdp_d_conv_ + z_dim, spitch,
+                                      dec_dim * sizeof(__nv_bfloat16), n_tokens, cudaMemcpyDeviceToDevice, stream_);
+                    cudaMemcpy2DAsync(gdp_beta_, beta_dim * sizeof(__nv_bfloat16), gdp_in_buf_ + gdp_d_conv_ + z_dim + dec_dim, spitch,
+                                      beta_dim * sizeof(__nv_bfloat16), n_tokens, cudaMemcpyDeviceToDevice, stream_);
+                }
+            } else {
+                if (n_tokens == 1) {
+                    if (auto r = linear_bf16_or_mxfp8(Tget("gdp_q.weight"), h_mixer_, gdp_qkv_, 1, gdp_q_dim, D); !r.ok()) return r;
+                    if (auto r = linear_bf16_or_mxfp8(Tget("gdp_k.weight"), h_mixer_, gdp_qkv_ + gdp_q_dim, 1, gdp_k_dim, D); !r.ok()) return r;
+                    if (auto r = linear_bf16_or_mxfp8(Tget("gdp_v.weight"), h_mixer_, gdp_qkv_ + gdp_q_dim + gdp_k_dim, 1, gdp_v_dim, D); !r.ok()) return r;
+                } else {
+                    if (auto r = linear_bf16_or_mxfp8(Tget("gdp_q.weight"), h_mixer_, gdp_q_, n_tokens, gdp_q_dim, D); !r.ok()) return r;
+                    if (auto r = linear_bf16_or_mxfp8(Tget("gdp_k.weight"), h_mixer_, gdp_k_, n_tokens, gdp_k_dim, D); !r.ok()) return r;
+                    if (auto r = linear_bf16_or_mxfp8(Tget("gdp_v.weight"), h_mixer_, gdp_v_, n_tokens, gdp_v_dim, D); !r.ok()) return r;
+                    const size_t dpitch = static_cast<size_t>(gdp_d_conv_) * sizeof(__nv_bfloat16);
+                    cudaMemcpy2DAsync(gdp_qkv_, dpitch, gdp_q_, gdp_q_dim * sizeof(__nv_bfloat16),
+                                      gdp_q_dim * sizeof(__nv_bfloat16), n_tokens, cudaMemcpyDeviceToDevice, stream_);
+                    cudaMemcpy2DAsync(gdp_qkv_ + gdp_q_dim, dpitch, gdp_k_, gdp_k_dim * sizeof(__nv_bfloat16),
+                                      gdp_k_dim * sizeof(__nv_bfloat16), n_tokens, cudaMemcpyDeviceToDevice, stream_);
+                    cudaMemcpy2DAsync(gdp_qkv_ + gdp_q_dim + gdp_k_dim, dpitch, gdp_v_, gdp_v_dim * sizeof(__nv_bfloat16),
+                                      gdp_v_dim * sizeof(__nv_bfloat16), n_tokens, cudaMemcpyDeviceToDevice, stream_);
+                }
+                if (auto r = linear_bf16_or_mxfp8(Tget("gdp_gate.weight"), h_mixer_, gdp_z_, n_tokens, z_dim, D); !r.ok()) return r;
+                if (auto r = linear_bf16_or_mxfp8(Tget("gdp_decay.weight"), h_mixer_, gdp_decay_, n_tokens, dec_dim, D); !r.ok()) return r;
+                if (auto r = linear_bf16_or_mxfp8(Tget("gdp_beta.weight"), h_mixer_, gdp_beta_, n_tokens, beta_dim, D); !r.ok()) return r;
+            }
+
+            const float* a_log_p = static_cast<const float*>(Tget("gdp_a_log")->ptr);
+            const float* dt_b_p = static_cast<const float*>(Tget("gdp_dt_bias")->ptr);
+            const float* onw_p = static_cast<const float*>(Tget("gdp_o_norm.weight")->ptr);
+
+            // Per-session recurrent conv1d + rank-3 Householder state updates
+            int row_off = 0;
+            for (const BatchSlice& sl : slices) {
+                const int Ts = sl.n_tokens;
+                if (Ts <= 0) continue;
+                NemoChonkForward* own = sl.owner;
+                const bool snaps = sl.save_gdp_snapshots && Ts <= kGdpRollbackSlots;
+                launch_gdp_conv1d_silu(
+                    qkv_in + static_cast<size_t>(row_off) * gdp_d_conv_,
+                    gdp_conv_w_[static_cast<size_t>(gi)],
+                    own->conv_state_[static_cast<size_t>(gi)],
+                    snaps ? own->conv_snap_[static_cast<size_t>(gi)] : nullptr,
+                    gdp_qkv_silu_ + static_cast<size_t>(row_off) * gdp_d_conv_,
+                    Ts, gdp_d_conv_, stream_);
+                launch_gdp_rank3_step(
+                    gdp_qkv_silu_ + static_cast<size_t>(row_off) * gdp_d_conv_,
+                    z_in + static_cast<size_t>(row_off) * z_dim,
+                    dec_in + static_cast<size_t>(row_off) * dec_dim,
+                    beta_in + static_cast<size_t>(row_off) * beta_dim,
+                    a_log_p, dt_b_p, onw_p,
+                    own->ssm_state_[static_cast<size_t>(gi)],
+                    snaps ? own->ssm_snap_[static_cast<size_t>(gi)] : nullptr,
+                    gdp_out_ + static_cast<size_t>(row_off) * z_dim,
+                    Ts, g.gdp_heads, g.norm_eps, stream_);
+                row_off += Ts;
+            }
+
+            if (auto r = linear_bf16_or_mxfp8(Tget("gdp_o.weight"), gdp_out_, u_mixer_, n_tokens, D, z_dim); !r.ok()) return r;
             ++gi;
         } else {
-            if (auto r = run_dsa_layer(pfx, di, /*is_mtp=*/false, h_mixer_, u_mixer_, n_tokens, pos); !r.ok()) return r;
+            if (auto r = run_dsa_layer_batch(pfx, di, /*is_mtp=*/false, slices, h_mixer_, u_mixer_, n_tokens, seq_bucket); !r.ok()) return r;
             ++di;
         }
 
-        // Step D: Write mixer update + fused FFN read (if block has FFN)
+        // Step D: Write mixer update + fused FFN read (or defer mixer write into next block's read if ffn==None!)
         const DevTensor* awl = Tget("wr_attn.write_logit");
         const DevTensor* aret = Tget("wr_attn.retention_logit");
         if (bs.ffn == FfnKind::None) {
-            launch_wide_residual_write_dual_read(
-                wide_streams_, u_mixer_, nullptr,
-                static_cast<const float*>(awl->ptr), static_cast<const float*>(aret->ptr), g.max_forget,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                n_tokens, D, g.norm_eps, stream_);
+            pend_u = u_mixer_;
+            pend_extra = nullptr;
+            pend_wl = static_cast<const float*>(awl->ptr);
+            pend_ret = static_cast<const float*>(aret->ptr);
             continue;
         }
 
@@ -778,7 +956,7 @@ model::Result NemoChonkForward::run_trunk(const int32_t* tokens, int n_tokens, i
             nullptr, nullptr, nullptr, nullptr, nullptr,
             n_tokens, D, g.norm_eps, stream_);
 
-        // Step E: Dense FFN or Latent Shortcut MoE + FFN wide_residual write
+        // Step E: Dense FFN or Latent Shortcut MoE (defer FFN write into next block's dual read!)
         const DevTensor* fwl = Tget("wr_ffn.write_logit");
         const DevTensor* fret = Tget("wr_ffn.retention_logit");
         if (bs.ffn == FfnKind::Dense) {
@@ -786,72 +964,199 @@ model::Result NemoChonkForward::run_trunk(const int32_t* tokens, int n_tokens, i
             launch_clamped_relu2(dense_mid_, dense_mid_, static_cast<int64_t>(n_tokens) * g.n_ff_dense,
                                  g.clamped_relu2_limit, /*round_before_sq=*/false, stream_);
             if (auto r = linear_bf16_or_mxfp8(Tget("ffn_w2.weight"), dense_mid_, u_routed_, n_tokens, D, g.n_ff_dense); !r.ok()) return r;
-            launch_wide_residual_write_dual_read(
-                wide_streams_, u_routed_, nullptr,
-                static_cast<const float*>(fwl->ptr), static_cast<const float*>(fret->ptr), g.max_forget,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                n_tokens, D, g.norm_eps, stream_);
+            pend_u = u_routed_;
+            pend_extra = nullptr;
+            pend_wl = static_cast<const float*>(fwl->ptr);
+            pend_ret = static_cast<const float*>(fret->ptr);
         } else {
             const int moe_idx = model_.moe_tier_index(b);
+            const uint8_t* const* d_tab = d_trunk_expert_tables_[static_cast<size_t>(moe_idx)];
             if (moe_disp.launched) {
                 if (auto r = finish_moe_routed(pfx, h_ffn_, u_routed_, u_shared_, n_tokens, moe_disp); !r.ok()) return r;
             } else {
-                if (auto r = run_moe_chunked(pfx, moe_idx, model_.tier(), h_sc_, h_ffn_, u_routed_, u_shared_, n_tokens); !r.ok()) return r;
+                if (auto r = run_moe_chunked(pfx, moe_idx, model_.tier(), d_tab, h_sc_, h_ffn_, u_routed_, u_shared_, n_tokens); !r.ok()) return r;
             }
-            launch_wide_residual_write_dual_read(
-                wide_streams_, u_routed_, u_shared_,
-                static_cast<const float*>(fwl->ptr), static_cast<const float*>(fret->ptr), g.max_forget,
-                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-                n_tokens, D, g.norm_eps, stream_);
+            pend_u = u_routed_;
+            pend_extra = u_shared_;
+            pend_wl = static_cast<const float*>(fwl->ptr);
+            pend_ret = static_cast<const float*>(fret->ptr);
         }
     }
 
-    // 3. Final 3-stream readout + RMSNorm -> h_final_ [n_tokens, D]
+    // 3. Fused final block write + final 3-stream readout + RMSNorm -> h_final_ [n_tokens, D]
     const DevTensor* ro_l = model_.tensor("wide_readout.read_logit");
     const DevTensor* out_n = model_.tensor("output_norm.weight");
-    launch_wide_residual_readout(
-        wide_streams_, static_cast<const float*>(ro_l->ptr), static_cast<const float*>(out_n->ptr),
-        h_final_, n_tokens, D, g.norm_eps, stream_);
+    launch_wide_residual_write_dual_read(
+        wide_streams_, pend_u, pend_extra, pend_wl, pend_ret, g.max_forget,
+        static_cast<const float*>(ro_l->ptr), static_cast<const float*>(out_n->ptr), h_final_,
+        nullptr, nullptr, nullptr, nullptr, nullptr,
+        n_tokens, D, g.norm_eps, stream_);
 
     if (compute_logits) {
-        if (n_tokens > kMaxWindowTokens) {
-            return {model::Status::Error, "nemochonk: compute_logits requires n_tokens <= kMaxWindowTokens"};
-        }
         const DevTensor* out_w = model_.tensor("output.weight");
         if (auto r = linear_bf16_to_f32(out_w, h_final_, d_logits_, n_tokens, g.n_vocab, D); !r.ok()) return r;
-        cudaMemcpyAsync(window_final_h_, h_final_, static_cast<size_t>(n_tokens) * D * sizeof(__nv_bfloat16),
-                        cudaMemcpyDeviceToDevice, stream_);
-        last_window_n_ = n_tokens;
-        last_window_pos_ = pos;
-        last_window_has_snaps_ = save_gdp_snapshots && n_tokens <= kGdpRollbackSlots;
-        last_window_tokens_.assign(tokens, tokens + n_tokens);
-    } else {
-        // Prefill chunk: advance MTP KV cache incrementally for all completed (next_tok, h_prev) pairs
         if (g.has_mtp && model_.config().mtp_depth > 0) {
-            if (has_prev_h_ && pos > 0) {
-                if (auto r = advance_mtp_kv(tokens, last_trunk_h_, 1, pos - 1); !r.ok()) return r;
-            }
-            if (n_tokens > 1) {
-                if (auto r = advance_mtp_kv(tokens + 1, h_final_, n_tokens - 1, pos); !r.ok()) return r;
+            int row_off = 0;
+            for (const BatchSlice& sl : slices) {
+                if (sl.n_tokens <= 0) continue;
+                cudaMemcpyAsync(sl.owner->window_final_h_, h_final_ + static_cast<size_t>(row_off) * D,
+                                static_cast<size_t>(sl.n_tokens) * D * sizeof(__nv_bfloat16),
+                                cudaMemcpyDeviceToDevice, stream_);
+                row_off += sl.n_tokens;
             }
         }
-        cudaMemcpyAsync(last_trunk_h_, h_final_ + static_cast<size_t>(n_tokens - 1) * D,
-                        static_cast<size_t>(D) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
-        has_prev_h_ = true;
-        committed_pos_ = pos + n_tokens;
     }
-
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return cuda_err("run_trunk sync");
     return {};
 }
 
-model::Result NemoChonkForward::sample_window(const model::DecodeRequest& r) {
+model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& slices, bool compute_logits) {
+    if (!initialized_) return {model::Status::Error, "nemochonk: forward not initialized"};
+    if (slices.empty()) return {};
+
+    int n_tokens = 0;
+    for (const BatchSlice& sl : slices) {
+        if (sl.n_tokens <= 0) continue;
+        if (sl.pos + sl.n_tokens > max_context_) return {model::Status::Refused, "nemochonk: context limit exceeded"};
+        if (sl.pos == 0) {
+            sl.owner->reset();
+        } else if (sl.owner->last_window_n_ > 0) {
+            const int auto_kept = static_cast<int>(sl.pos - sl.owner->last_window_pos_);
+            if (auto_kept >= 1 && auto_kept <= sl.owner->last_window_n_) {
+                if (auto r = sl.owner->commit_window(auto_kept); !r.ok()) return r;
+            }
+        }
+        std::memcpy(h_tokens_ + n_tokens, sl.tokens, static_cast<size_t>(sl.n_tokens) * sizeof(int32_t));
+        for (int t = 0; t < sl.n_tokens; ++t) {
+            h_slots_[n_tokens + t] = static_cast<int32_t>(sl.pos + t);
+            h_lens_[n_tokens + t] = static_cast<int32_t>(sl.pos + t + 1);
+        }
+        n_tokens += sl.n_tokens;
+    }
+    if (n_tokens <= 0) return {};
+    if (n_tokens > kPrefillChunk) return {model::Status::Error, "nemochonk: batch exceeds kPrefillChunk"};
+    if (compute_logits && n_tokens > kMaxWindowTokens) {
+        return {model::Status::Error, "nemochonk: compute_logits requires n_tokens <= kMaxWindowTokens"};
+    }
+
+    if (model_.tier() && !all_trunk_vram_resident_) model_.tier()->begin_token(n_tokens);
+
+    // Upload tokens, KV slots, and seq_lens ONCE before the 40-block trunk (outside any CUDA Graph!)
+    cudaMemcpyAsync(d_tokens_, h_tokens_, static_cast<size_t>(n_tokens) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(d_slots_, h_slots_, static_cast<size_t>(n_tokens) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+    cudaMemcpyAsync(d_seq_lens_, h_lens_, static_cast<size_t>(n_tokens) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+
+    const Geometry& g = model_.geo();
+    const int D = g.n_embd;
+
+    // 100%-VRAM-resident CUDA Graph capture/replay (supports BOTH c=1 solo AND c=4 batched decode!)
+    const bool can_graph = (compute_logits && all_trunk_vram_resident_ &&
+                            n_tokens <= kMaxWindowTokens && !slices.empty());
+    if (can_graph) {
+        int max_seq_end = 0;
+        for (const BatchSlice& sl : slices) {
+            if (sl.n_tokens <= 0) continue;
+            max_seq_end = std::max(max_seq_end, static_cast<int>(sl.pos + sl.n_tokens));
+        }
+        const int seq_bucket = std::min<int>(static_cast<int>(max_context_), ((max_seq_end + 1023) / 1024) * 1024);
+
+        uint64_t gkey = 14695981039346656037ull;
+        auto mix = [&](uint64_t v) { gkey ^= v; gkey *= 1099511628211ull; };
+        mix(static_cast<uint64_t>(slices.size()));
+        mix(static_cast<uint64_t>(n_tokens));
+        mix(static_cast<uint64_t>(seq_bucket));
+        for (const BatchSlice& sl : slices) {
+            const bool snaps = sl.save_gdp_snapshots && sl.n_tokens <= kGdpRollbackSlots;
+            mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sl.owner)));
+            mix(static_cast<uint64_t>(sl.n_tokens));
+            mix(static_cast<uint64_t>(snaps ? 1 : 0));
+        }
+
+        auto git = trunk_graphs_.find(gkey);
+        if (git != trunk_graphs_.end() && git->second != nullptr) {
+            if (cudaGraphLaunch(git->second, stream_) != cudaSuccess) return cuda_err("cudaGraphLaunch trunk");
+            resident_lookups_ += static_cast<int64_t>(d_trunk_expert_tables_.size()) * n_tokens * g.n_expert_used;
+        } else if (++trunk_graph_seen_[gkey] >= 2) {
+            // Capture on 2nd call for this key (after 1st call warmed cuBLAS plans & workspaces!)
+            if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                model::Result r = emit_trunk_kernels(slices, n_tokens, /*compute_logits=*/true, seq_bucket);
+                cudaGraph_t graph = nullptr;
+                const cudaError_t end_err = cudaStreamEndCapture(stream_, &graph);
+                if (r.ok() && end_err == cudaSuccess && graph != nullptr) {
+                    cudaGraphExec_t exec = nullptr;
+                    if (cudaGraphInstantiateWithFlags(&exec, graph, 0) == cudaSuccess && exec != nullptr) {
+                        trunk_graphs_[gkey] = exec;
+                        cudaGraphDestroy(graph);
+                        if (cudaGraphLaunch(exec, stream_) != cudaSuccess) return cuda_err("cudaGraphLaunch first");
+                    } else {
+                        cudaGraphDestroy(graph);
+                        if (auto r2 = emit_trunk_kernels(slices, n_tokens, /*compute_logits=*/true, seq_bucket); !r2.ok()) return r2;
+                    }
+                } else {
+                    if (graph) cudaGraphDestroy(graph);
+                    cudaGetLastError();
+                    if (!r.ok()) return r;
+                    if (auto r2 = emit_trunk_kernels(slices, n_tokens, /*compute_logits=*/true, seq_bucket); !r2.ok()) return r2;
+                }
+            } else {
+                if (auto r = emit_trunk_kernels(slices, n_tokens, /*compute_logits=*/true, seq_bucket); !r.ok()) return r;
+            }
+        } else {
+            if (auto r = emit_trunk_kernels(slices, n_tokens, /*compute_logits=*/true, seq_bucket); !r.ok()) return r;
+        }
+
+        for (const BatchSlice& sl : slices) {
+            if (sl.n_tokens <= 0) continue;
+            NemoChonkForward* own = sl.owner;
+            own->last_window_n_ = sl.n_tokens;
+            own->last_window_pos_ = sl.pos;
+            own->last_window_has_snaps_ = sl.save_gdp_snapshots && sl.n_tokens <= kGdpRollbackSlots;
+            own->last_window_tokens_.assign(sl.tokens, sl.tokens + sl.n_tokens);
+        }
+        return {};
+    }
+
+    if (auto r = emit_trunk_kernels(slices, n_tokens, compute_logits, /*seq_bucket=*/0); !r.ok()) return r;
+
+    if (compute_logits) {
+        for (const BatchSlice& sl : slices) {
+            if (sl.n_tokens <= 0) continue;
+            NemoChonkForward* own = sl.owner;
+            own->last_window_n_ = sl.n_tokens;
+            own->last_window_pos_ = sl.pos;
+            own->last_window_has_snaps_ = sl.save_gdp_snapshots && sl.n_tokens <= kGdpRollbackSlots;
+            own->last_window_tokens_.assign(sl.tokens, sl.tokens + sl.n_tokens);
+        }
+        return {};
+    }
+
+    // Prefill chunk (single session): advance MTP KV incrementally & sync
+    const BatchSlice& sl = slices[0];
+    if (g.has_mtp && model_.config().mtp_depth > 0) {
+        if (has_prev_h_ && sl.pos > 0) {
+            if (auto r = advance_mtp_kv(sl.tokens, last_trunk_h_, 1, sl.pos - 1); !r.ok()) return r;
+        }
+        if (sl.n_tokens > 1) {
+            if (auto r = advance_mtp_kv(sl.tokens + 1, h_final_, sl.n_tokens - 1, sl.pos); !r.ok()) return r;
+        }
+        cudaMemcpyAsync(last_trunk_h_, h_final_ + static_cast<size_t>(sl.n_tokens - 1) * D,
+                        static_cast<size_t>(D) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+        has_prev_h_ = true;
+    }
+    committed_pos_ = sl.pos + sl.n_tokens;
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return cuda_err("run_trunk prefill sync");
+    return {};
+}
+
+model::Result NemoChonkForward::sample_slice(const model::DecodeRequest& r, int row_offset, NemoChonkForward* target_owner) {
     const int T = r.n_tokens;
     const int n_vocab = model_.geo().n_vocab;
+    const float* slice_logits = d_logits_ + static_cast<size_t>(row_offset) * n_vocab;
+    int32_t* slice_picks = d_picks_ + row_offset;
+    const bool has_bias = (target_owner != nullptr && target_owner->logit_bias_on_ && target_owner->d_logit_bias_ != nullptr);
     const bool greedy = (r.sampling == nullptr || r.sampling->greedy || r.sampling->temperature <= 0.0f);
 
-    if (greedy && (r.sampling == nullptr || (r.sampling->logit_bias == nullptr && r.sampling->penalty_last_n <= 0))) {
-        launch_argmax_f32(d_logits_, d_picks_, T, n_vocab, stream_);
+    if (greedy && !has_bias && (r.sampling == nullptr || (r.sampling->logit_bias == nullptr && r.sampling->penalty_last_n <= 0))) {
+        launch_argmax_f32(slice_logits, slice_picks, T, n_vocab, stream_);
     } else {
         const int* d_hist = nullptr;
         if (r.history != nullptr && r.history_len > 0) {
@@ -865,25 +1170,86 @@ model::Result NemoChonkForward::sample_window(const model::DecodeRequest& r) {
             d_hist = d_history_;
         }
         kernels::SamplerParams sp = r.sampling ? *r.sampling : kernels::SamplerParams{};
-        kernels::sample_tokens(d_logits_, T, n_vocab, d_hist, r.history_len, sp, d_picks_, stream_);
+        if (has_bias && sp.logit_bias == nullptr) sp.logit_bias = target_owner->d_logit_bias_;
+        kernels::sample_tokens(slice_logits, T, n_vocab, d_hist, r.history_len, sp, slice_picks, stream_);
     }
 
-    cudaMemcpyAsync(h_picks_, d_picks_, static_cast<size_t>(T) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+    cudaMemcpyAsync(h_picks_ + row_offset, slice_picks, static_cast<size_t>(T) * sizeof(int32_t),
+                    cudaMemcpyDeviceToHost, stream_);
     if (r.logits != nullptr) {
-        cudaMemcpyAsync(r.logits, d_logits_ + static_cast<size_t>(T - 1) * n_vocab,
+        cudaMemcpyAsync(r.logits, slice_logits + static_cast<size_t>(T - 1) * n_vocab,
                         static_cast<size_t>(n_vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
     }
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return cuda_err("sample_window sync");
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return cuda_err("sample_slice sync");
 
     if (r.row_tokens != nullptr) {
-        for (int t = 0; t < T; ++t) r.row_tokens[t] = h_picks_[t];
+        for (int t = 0; t < T; ++t) r.row_tokens[t] = h_picks_[row_offset + t];
     }
     if (r.next_token != nullptr) {
-        *r.next_token = h_picks_[T - 1];
+        *r.next_token = h_picks_[row_offset + T - 1];
     }
-    if (T == 1) {
-        // Plain single-token decode commits immediately
-        return commit_window(1);
+    if (T == 1 && target_owner != nullptr) {
+        return target_owner->commit_window(1);
+    }
+    return {};
+}
+
+model::Result NemoChonkForward::sample_batch(NemoChonkForward* const* owners, const model::DecodeRequest* reqs, int n) {
+    const int n_vocab = model_.geo().n_vocab;
+    int total_T = 0;
+    for (int i = 0; i < n; ++i) {
+        const model::DecodeRequest& r = reqs[i];
+        const int T = r.n_tokens;
+        if (T <= 0) continue;
+        NemoChonkForward* own = owners[i];
+        const float* slice_logits = d_logits_ + static_cast<size_t>(total_T) * n_vocab;
+        int32_t* slice_picks = d_picks_ + total_T;
+        const bool has_bias = (own != nullptr && own->logit_bias_on_ && own->d_logit_bias_ != nullptr);
+        const bool greedy = (r.sampling == nullptr || r.sampling->greedy || r.sampling->temperature <= 0.0f);
+
+        if (greedy && !has_bias && (r.sampling == nullptr || (r.sampling->logit_bias == nullptr && r.sampling->penalty_last_n <= 0))) {
+            launch_argmax_f32(slice_logits, slice_picks, T, n_vocab, stream_);
+        } else {
+            const int* d_hist = nullptr;
+            if (r.history != nullptr && r.history_len > 0) {
+                const size_t need = static_cast<size_t>(T) * static_cast<size_t>(r.history_len);
+                if (need > d_history_cap_) {
+                    free_dev(d_history_);
+                    if (!alloc_dev(d_history_, need)) return cuda_err("allocate sampler history");
+                    d_history_cap_ = need;
+                }
+                cudaMemcpyAsync(d_history_, r.history, need * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+                d_hist = d_history_;
+            }
+            kernels::SamplerParams sp = r.sampling ? *r.sampling : kernels::SamplerParams{};
+            if (has_bias && sp.logit_bias == nullptr) sp.logit_bias = own->d_logit_bias_;
+            kernels::sample_tokens(slice_logits, T, n_vocab, d_hist, r.history_len, sp, slice_picks, stream_);
+        }
+        if (r.logits != nullptr) {
+            cudaMemcpyAsync(r.logits, slice_logits + static_cast<size_t>(T - 1) * n_vocab,
+                            static_cast<size_t>(n_vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
+        }
+        total_T += T;
+    }
+    if (total_T <= 0) return {};
+    cudaMemcpyAsync(h_picks_, d_picks_, static_cast<size_t>(total_T) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream_);
+    if (cudaStreamSynchronize(stream_) != cudaSuccess) return cuda_err("sample_batch sync");
+
+    int row_off = 0;
+    for (int i = 0; i < n; ++i) {
+        const model::DecodeRequest& r = reqs[i];
+        const int T = r.n_tokens;
+        if (T <= 0) continue;
+        if (r.row_tokens != nullptr) {
+            for (int t = 0; t < T; ++t) r.row_tokens[t] = h_picks_[row_off + t];
+        }
+        if (r.next_token != nullptr) {
+            *r.next_token = h_picks_[row_off + T - 1];
+        }
+        if (T == 1 && owners[i] != nullptr) {
+            if (auto res = owners[i]->commit_window(1); !res.ok()) return res;
+        }
+        row_off += T;
     }
     return {};
 }
@@ -894,7 +1260,6 @@ model::Result NemoChonkForward::commit_window(int kept) {
     const int accept_idx = k - 1;
     const int D = model_.geo().n_embd;
 
-    // 1. Roll back all 32 GDP layers to accepted slot `accept_idx` when rejected draft rows exist
     if (last_window_has_snaps_ && k < last_window_n_) {
         for (int gi = 0; gi < n_gdp_; ++gi) {
             launch_gdp_rollback(
@@ -904,7 +1269,6 @@ model::Result NemoChonkForward::commit_window(int kept) {
         }
     }
 
-    // 2. Sync MTP DSA KV cache for the accepted window pairs
     if (model_.geo().has_mtp && model_.config().mtp_depth > 0) {
         if (has_prev_h_ && last_window_pos_ > 0) {
             if (auto r = advance_mtp_kv(last_window_tokens_.data(), last_trunk_h_, 1, last_window_pos_ - 1); !r.ok()) return r;
@@ -912,15 +1276,25 @@ model::Result NemoChonkForward::commit_window(int kept) {
         if (k > 1) {
             if (auto r = advance_mtp_kv(last_window_tokens_.data() + 1, window_final_h_, k - 1, last_window_pos_); !r.ok()) return r;
         }
+        cudaMemcpyAsync(last_trunk_h_, window_final_h_ + static_cast<size_t>(accept_idx) * D,
+                        static_cast<size_t>(D) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
+        has_prev_h_ = true;
     }
-
-    // 3. Latch accepted row's final_hidden for the next decode / draft_begin step
-    cudaMemcpyAsync(last_trunk_h_, window_final_h_ + static_cast<size_t>(accept_idx) * D,
-                    static_cast<size_t>(D) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
-    has_prev_h_ = true;
     committed_pos_ = last_window_pos_ + k;
     last_window_n_ = 0;
-    if (cudaStreamSynchronize(stream_) != cudaSuccess) return cuda_err("commit_window sync");
+    return {};
+}
+
+model::Result NemoChonkForward::set_logit_bias(const float* bias) {
+    logit_bias_on_ = (bias != nullptr);
+    if (!logit_bias_on_) return {};
+    const size_t n_vocab = static_cast<size_t>(model_.geo().n_vocab);
+    if (!d_logit_bias_ && !alloc_dev(d_logit_bias_, n_vocab)) {
+        return cuda_err("allocate logit bias");
+    }
+    if (cudaMemcpyAsync(d_logit_bias_, bias, n_vocab * sizeof(float), cudaMemcpyHostToDevice, stream_) != cudaSuccess) {
+        return cuda_err("upload logit bias");
+    }
     return {};
 }
 
@@ -940,13 +1314,20 @@ model::Result NemoChonkForward::draft(int32_t anchor, int64_t pos, int max_n,
                                       std::vector<int32_t>& out_ids, std::vector<float>& out_conf) {
     out_ids.clear();
     out_conf.clear();
+    if (last_window_n_ > 0) {
+        const int auto_kept = static_cast<int>(pos - last_window_pos_);
+        if (auto_kept >= 1 && auto_kept <= last_window_n_) {
+            if (auto r = commit_window(auto_kept); !r.ok()) return r;
+        }
+    }
     const Geometry& g = model_.geo();
     if (!g.has_mtp || model_.config().mtp_depth <= 0 || !has_prev_h_ || max_n <= 0) return {};
 
-    // Dynamic `--mtp-adaptive` VRAM hit-rate gate (PREP_DOSSIER §5.4)
     double hit_rate = 1.0;
-    if (model_.tier() && model_.tier()->lookups() > 0) {
-        hit_rate = static_cast<double>(model_.tier()->hits()) / static_cast<double>(model_.tier()->lookups());
+    if (model_.tier()) {
+        const int64_t total_l = model_.tier()->lookups() + resident_lookups_;
+        const int64_t total_h = model_.tier()->hits() + resident_lookups_;
+        if (total_l > 0) hit_rate = static_cast<double>(total_h) / static_cast<double>(total_l);
     }
     const int eff_depth = std::min(
         max_n, adaptive_mtp_depth(model_.config().mtp_depth, hit_rate, model_.config().mtp_adaptive));
@@ -966,7 +1347,6 @@ model::Result NemoChonkForward::draft(int32_t anchor, int64_t pos, int max_n,
         return {model::Status::Error, "nemochonk: incomplete MTP tensors"};
     }
 
-    // Start from `last_trunk_h_` (position `pos - 1`) and `anchor` (token at `pos`)
     cudaMemcpyAsync(mtp_h_cur_, last_trunk_h_, static_cast<size_t>(D) * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice, stream_);
     int32_t cur_tok = anchor;
 
@@ -974,44 +1354,41 @@ model::Result NemoChonkForward::draft(int32_t anchor, int64_t pos, int max_n,
         const int64_t mtp_pos = (pos > 0 ? pos - 1 : 0) + step;
         if (mtp_pos >= max_context_) break;
 
-        if (model_.draft_tier()) model_.draft_tier()->begin_token(1);
-        cudaMemcpyAsync(d_tokens_, &cur_tok, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        if (model_.draft_tier() && d_mtp_expert_table_ == nullptr) model_.draft_tier()->begin_token(1);
+        h_tokens_[0] = cur_tok;
+        cudaMemcpyAsync(d_tokens_, h_tokens_, sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
 
-        // 1. Megatron concat-norm + mtp.linear [1, 6144] -> [1, 3072]
         launch_mtp_megatron_concat_norm(
             d_tokens_, static_cast<const __nv_bfloat16*>(emb->ptr), mtp_h_cur_,
             static_cast<const float*>(ne->ptr), static_cast<const float*>(nh->ptr),
             mtp_eh_, 1, D, g.norm_eps, stream_);
         if (auto r = linear_bf16_or_mxfp8(lin, mtp_eh_, mtp_x0_, 1, D, 2 * D); !r.ok()) return r;
 
-        // 2. Single-stream MTP decoder layer: pre-mixer shortcut input = RMSNorm(mtp_x0_, mtp.0.sc_norm)
         launch_rmsnorm_bf16(mtp_x0_, static_cast<const float*>(an->ptr), h_mixer_, 1, D, g.norm_eps, stream_);
         launch_rmsnorm_bf16(mtp_x0_, static_cast<const float*>(sc_n->ptr), h_sc_, 1, D, g.norm_eps, stream_);
 
         MoeDispatch md;
         const bool mtp_overlap = model_.config().shortcut_moe_overlap && model_.draft_tier() != nullptr;
         if (mtp_overlap) {
-            if (auto r = start_moe_routed("mtp.0.", 0, model_.draft_tier(), h_sc_, 1, md); !r.ok()) return r;
+            if (auto r = start_moe_routed("mtp.0.", 0, model_.draft_tier(), d_mtp_expert_table_, h_sc_, 1, md); !r.ok()) return r;
         }
 
-        // 3. MTP DSA sparse MQA (fp8_kv_cache = false -> BF16 KV cache!)
-        if (auto r = run_dsa_layer("mtp.0.", 0, /*is_mtp=*/true, h_mixer_, u_mixer_, 1, mtp_pos); !r.ok()) return r;
+        std::vector<BatchSlice> single = {{this, &cur_tok, 1, mtp_pos, false}};
+        if (auto r = run_dsa_layer_batch("mtp.0.", 0, /*is_mtp=*/true, single, h_mixer_, u_mixer_, 1); !r.ok()) return r;
 
-        // 4. Residual + FFN norm + Shortcut MoE
         launch_bf16_add(mtp_x0_, u_mixer_, mtp_res_, D, stream_);
         launch_rmsnorm_bf16(mtp_res_, static_cast<const float*>(ffn_n->ptr), h_ffn_, 1, D, g.norm_eps, stream_);
         if (md.launched) {
             if (auto r = finish_moe_routed("mtp.0.", h_ffn_, u_routed_, u_shared_, 1, md); !r.ok()) return r;
         } else if (model_.draft_tier() != nullptr) {
-            if (auto r = run_moe_chunked("mtp.0.", 0, model_.draft_tier(), h_sc_, h_ffn_, u_routed_, u_shared_, 1); !r.ok()) return r;
+            if (auto r = run_moe_chunked("mtp.0.", 0, model_.draft_tier(), d_mtp_expert_table_,
+                                         h_sc_, h_ffn_, u_routed_, u_shared_, 1); !r.ok()) return r;
         }
 
-        // 5. h_mtp = residual + u_routed + u_shared; h_mtp_normed = RMSNorm(h_mtp, mtp.norm)
         launch_bf16_add(u_routed_, u_shared_, u_mixer_, D, stream_);
         launch_bf16_add(mtp_res_, u_mixer_, mtp_h_cur_, D, stream_);
         launch_rmsnorm_bf16(mtp_h_cur_, static_cast<const float*>(fn->ptr), mtp_h_norm_, 1, D, g.norm_eps, stream_);
 
-        // 6. Draft-only lm_head (`--draft-lm-head q80-screen` vs exact BF16)
         if (model_.config().draft_lm_head == DraftLmHeadMode::Q80Screen &&
             model_.draft_head_screen() != nullptr && model_.draft_head_q80() != nullptr) {
             launch_bf16_to_f32(mtp_h_norm_, mtp_h_f32_, D, stream_);

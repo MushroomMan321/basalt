@@ -62,6 +62,33 @@ void launch_mxfp4_nongated_w2_accum(
     int n_ff,
     cudaStream_t stream);
 
+/// Zero-sync 100%-VRAM-resident indexed W1+Clamped-ReLU^2: indexes `layer_expert_table[topk_ids[e]]` directly on GPU.
+void launch_mxfp4_nongated_w1_indexed(
+    const uint8_t* const* layer_expert_table,
+    const int32_t* topk_ids,
+    const __nv_bfloat16* h_lat,
+    __nv_bfloat16* mid_out,
+    int num_tokens,
+    int top_k,
+    int n_lat,
+    int n_ff,
+    float clamp_scale,
+    cudaStream_t stream);
+
+/// Zero-sync 100%-VRAM-resident indexed W2+accum: indexes `layer_expert_table[topk_ids[e]]` directly on GPU.
+void launch_mxfp4_nongated_w2_indexed(
+    const uint8_t* const* layer_expert_table,
+    size_t w2_offset,
+    const int32_t* topk_ids,
+    const float* topk_weights,
+    const __nv_bfloat16* mid_in,
+    float* y_lat_accum,
+    int num_tokens,
+    int top_k,
+    int n_lat,
+    int n_ff,
+    cudaStream_t stream);
+
 /// Latent RMSNorm (`y_lat` [num_tokens, n_lat] FP32 -> BF16 normed for `routed_expert_up_proj`).
 void launch_latent_rmsnorm(
     const float* y_lat_accum,

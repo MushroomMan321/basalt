@@ -22,7 +22,7 @@ struct ExpertTierSpec;
 
 namespace basalt::models::nemochonk {
 
-inline constexpr int kMaxWindowTokens = 8;
+inline constexpr int kMaxWindowTokens = 16;
 
 struct DevTensor {
     std::string name;
@@ -72,6 +72,7 @@ public:
 private:
     bool open_tiers(const model::LoadRequest& req, core::LoadPlan& reads, std::string& err);
     bool build_draft_q80_screen(std::string& err);
+    bool fuse_gdp_inputs(std::string& err);
 
     NemoChonkOptions cfg_;
     Pack pack_;

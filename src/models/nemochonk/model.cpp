@@ -118,6 +118,7 @@ bool NemoChonkModel::open_tiers(const model::LoadRequest& req, core::LoadPlan& r
     spec.claims_per_row = kClaimsPerRow;
     spec.victim_half_life = kVictimHalfLife;
     spec.admit_margin = kAdmitMargin;
+    spec.keep_homes = true;
     spec.lend_segment = kExpertLendSeg;
 
     tier_ = std::make_unique<core::ExpertTier>(std::move(spec));
@@ -157,6 +158,7 @@ bool NemoChonkModel::open_tiers(const model::LoadRequest& req, core::LoadPlan& r
         dspec.claims_per_row = kClaimsPerRow;
         dspec.victim_half_life = kVictimHalfLife;
         dspec.admit_margin = kAdmitMargin;
+        dspec.keep_homes = true;
 
         draft_tier_ = std::make_unique<core::ExpertTier>(std::move(dspec));
         if (!draft_tier_->open(res, h_rows_, reads, err)) return false;
@@ -298,6 +300,60 @@ model::Result NemoChonkModel::plan(const model::LoadRequest& req, core::LoadPlan
     return {};
 }
 
+bool NemoChonkModel::fuse_gdp_inputs(std::string& err) {
+    static const char* kParts[6] = {
+        "gdp_q.weight", "gdp_k.weight", "gdp_v.weight",
+        "gdp_gate.weight", "gdp_decay.weight", "gdp_beta.weight",
+    };
+    const Geometry& g = pack_.geo;
+    int fused_count = 0;
+    for (int b = 0; b < g.n_blocks; ++b) {
+        if (g.blocks[static_cast<size_t>(b)].mixer != MixerKind::Gdp) continue;
+        const std::string pfx = "blk." + std::to_string(b) + ".";
+        uint64_t total_bytes = 0;
+        uint64_t total_rows = 0;
+        const DevTensor* parts[6] = {};
+        for (int i = 0; i < 6; ++i) {
+            parts[i] = tensor(pfx + kParts[i]);
+            if (!parts[i] || !parts[i]->ptr || parts[i]->type != 30) {
+                err = "nemochonk: missing BF16 GDP input weight " + pfx + kParts[i];
+                return false;
+            }
+            total_bytes += parts[i]->bytes;
+            if (parts[i]->shape.size() >= 2) total_rows += parts[i]->shape[1];
+        }
+        void* fused_ptr = nullptr;
+        if (cudaMalloc(&fused_ptr, total_bytes) != cudaSuccess) {
+            // Non-fatal fallback: keep unfused tensors if VRAM is tight
+            return true;
+        }
+        uint64_t off = 0;
+        for (int i = 0; i < 6; ++i) {
+            cudaMemcpy(static_cast<uint8_t*>(fused_ptr) + off, parts[i]->ptr, parts[i]->bytes, cudaMemcpyDeviceToDevice);
+            off += parts[i]->bytes;
+        }
+        for (int i = 0; i < 6; ++i) {
+            auto it = dev_.find(pfx + kParts[i]);
+            if (it != dev_.end()) {
+                if (it->second.ptr) cudaFree(it->second.ptr);
+                dev_.erase(it);
+            }
+        }
+        DevTensor dt;
+        dt.name = pfx + "gdp_in.weight";
+        dt.ptr = fused_ptr;
+        dt.type = 30;
+        dt.bytes = total_bytes;
+        dt.shape = {static_cast<uint64_t>(g.n_embd), total_rows};
+        dev_.emplace(dt.name, std::move(dt));
+        ++fused_count;
+    }
+    if (fused_count > 0) {
+        basalt::log::info("nemochonk", "fused 6 BF16 GDP input projections -> 1 matrix across %d GDP blocks (0 extra VRAM)", fused_count);
+    }
+    return true;
+}
+
 model::Result NemoChonkModel::attach(const model::LoadRequest& req,
                                      std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
     std::string err;
@@ -308,6 +364,9 @@ model::Result NemoChonkModel::attach(const model::LoadRequest& req,
         return {model::Status::Error, "nemochonk: mtp tier attach: " + err};
     }
     if (!build_draft_q80_screen(err)) {
+        return {model::Status::Error, err};
+    }
+    if (!fuse_gdp_inputs(err)) {
         return {model::Status::Error, err};
     }
 

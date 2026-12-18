@@ -136,7 +136,7 @@ __device__ void gdp_rank3_step_stage(
     for (int t = 0; t < num_tokens; ++t) {
         const __nv_bfloat16* row_qkv = qkv_silu + static_cast<size_t>(t) * d_conv;
 
-        // 1. Load q and k_0..2 into shared memory, and compute decay/beta gates in FP32.
+        // 1. Load q, k_0..2, and v_0..2 into shared memory, and compute decay/beta gates in FP32.
         if (tid < kQkDim) {
             sq[tid] = __bfloat162float(row_qkv[static_cast<size_t>(head) * kQkDim + tid]);
             const __nv_bfloat16* k_head = row_qkv + q_dim + static_cast<size_t>(head) * (kNumHH * kQkDim);
@@ -144,10 +144,10 @@ __device__ void gdp_rank3_step_stage(
             for (int r = 0; r < kNumHH; ++r) {
                 sk[r][tid] = __bfloat162float(k_head[r * kQkDim + tid]);
             }
-        } else if (tid < kQkDim + kNumHH * kVDim) {
-            const int idx = tid - kQkDim;
-            const int r = idx / kVDim;
-            const int vi = idx % kVDim;
+        }
+        if (tid < kNumHH * kVDim) {
+            const int r = tid / kVDim;
+            const int vi = tid % kVDim;
             const __nv_bfloat16* v_head = row_qkv + q_dim + k_dim + static_cast<size_t>(head) * (kNumHH * kVDim);
             sv[r][vi] = __bfloat162float(v_head[r * kVDim + vi]);
         }

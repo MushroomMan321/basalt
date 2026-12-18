@@ -57,4 +57,20 @@ if(BUILD_TESTING)
     )
     target_link_libraries(nemochonk_cpu_offload_oracle_test PRIVATE kernels_cpu platform)
     basalt_cpu_test(NAME nemochonk_cpu_offload_oracle_test COMMAND nemochonk_cpu_offload_oracle_test)
+
+    add_executable(nemochonk_gpu_parity_test
+        src/models/nemochonk/gpu_parity_test.cpp
+    )
+    target_include_directories(nemochonk_gpu_parity_test
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories}
+    )
+    target_link_libraries(nemochonk_gpu_parity_test PRIVATE nemochonk_kernels ${_gpu_runtime_target} CUDA::cublas)
+
+    add_executable(nemochonk_e2e_parity_test
+        src/models/nemochonk/e2e_parity_test.cpp
+    )
+    target_include_directories(nemochonk_e2e_parity_test
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories}
+    )
+    target_link_libraries(nemochonk_e2e_parity_test PRIVATE model_nemochonk model_file platform)
 endif()

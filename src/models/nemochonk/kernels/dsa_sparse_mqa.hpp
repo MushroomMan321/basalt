@@ -58,8 +58,13 @@ void launch_dsa_indexer_topk(
     int topk,
     cudaStream_t stream);
 
+inline constexpr int kDsaSplitK = 8;
+inline constexpr int kDsaSplitRowFloats = 258;  // 256 acc + m_max + l_sum
+
 /// Sparse NoPE MQA attention (`16 Q heads / 1 KV head`, `head_dim = 256`, `scale = 1/16`)
 /// reading exclusively from gathered `topk_indices` in the 528B FP8 KV cache.
+/// When `split_scratch != nullptr` (sized `num_tokens * 16 * kDsaSplitK * kDsaSplitRowFloats` floats) and
+/// `topk >= 256`, uses 8-way Split-K FlashDecoding across 128..512 CTAs for full Blackwell SM saturation.
 void launch_dsa_sparse_mqa_attn(
     const __nv_bfloat16* q_mqa,
     const uint8_t* kv_cache_528,
@@ -67,6 +72,7 @@ void launch_dsa_sparse_mqa_attn(
     __nv_bfloat16* out,
     int num_tokens,
     int topk,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float* split_scratch = nullptr);
 
 }  // namespace basalt::models::nemochonk

@@ -110,6 +110,40 @@ model::Result NemoChonkSession::prefill_chunk(const model::PrefillRequest& r) {
     return {};
 }
 
+model::Result NemoChonkSession::decode_batch(ModelSession* const* sessions, const model::DecodeRequest* reqs, int n) {
+    if (n <= 0) return {};
+    if (n == 1) return sessions[0]->decode_window(reqs[0]);
+    if (!fwd_) return {model::Status::Error, "nemochonk: session device state not initialized"};
+
+    std::vector<NemoChonkForward::BatchSlice> slices;
+    slices.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        auto* s = dynamic_cast<NemoChonkSession*>(sessions[i]);
+        if (!s || !s->fwd_) return {model::Status::Error, "nemochonk: invalid session in decode_batch"};
+        if (reqs[i].n_tokens <= 0) continue;
+        if (reqs[i].pos == 0) s->current_pos_ = 0;
+        const bool snaps = reqs[i].n_tokens > 1 && reqs[i].n_tokens <= kGdpRollbackSlots;
+        slices.push_back({s->fwd_.get(), reqs[i].tokens, reqs[i].n_tokens, reqs[i].pos, snaps});
+    }
+    if (slices.empty()) return {};
+
+    if (model::Result res = fwd_->run_trunk_batch(slices, /*compute_logits=*/true); !res.ok()) return res;
+
+    std::vector<NemoChonkForward*> owners;
+    owners.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        auto* s = dynamic_cast<NemoChonkSession*>(sessions[i]);
+        owners.push_back(s ? s->fwd_.get() : nullptr);
+    }
+    if (model::Result res = fwd_->sample_batch(owners.data(), reqs, n); !res.ok()) return res;
+    for (int i = 0; i < n; ++i) {
+        if (reqs[i].n_tokens <= 0) continue;
+        auto* s = dynamic_cast<NemoChonkSession*>(sessions[i]);
+        s->current_pos_ = reqs[i].pos + reqs[i].n_tokens;
+    }
+    return {};
+}
+
 model::Result NemoChonkSession::decode_kept(ModelSession* const* sessions, const int* kept, int n) {
     for (int i = 0; i < n; ++i) {
         auto* s = dynamic_cast<NemoChonkSession*>(sessions[i]);
@@ -139,6 +173,14 @@ model::Result NemoChonkSession::draft_end(int32_t* ids, float* conf, int max_n, 
     return {};
 }
 
+model::Result NemoChonkSession::set_logit_bias(const float* bias) {
+    if (!fwd_) {
+        if (bias == nullptr) return {};
+        return {model::Status::Error, "nemochonk: session device state not initialized"};
+    }
+    return fwd_->set_logit_bias(bias);
+}
+
 model::Result NemoChonkSession::copy_logits(int row, float* out) {
     if (!fwd_) return {model::Status::Error, "nemochonk: session device state not initialized"};
     return fwd_->copy_logits(row, out);
@@ -151,6 +193,10 @@ model::ModelSession::ExpertCounts NemoChonkSession::expert_counts() const {
         c.lookups = t->lookups();
         c.offloaded = t->offloaded();
         c.files = t->file_lookups();
+    }
+    if (fwd_) {
+        c.hits += fwd_->resident_lookups();
+        c.lookups += fwd_->resident_lookups();
     }
     return c;
 }
