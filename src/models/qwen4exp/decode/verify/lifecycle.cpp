@@ -290,6 +290,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         ple_q8_ = b.take<uint8_t>(basalt::kernels::native_q8_1_bytes((int) N, (int) T));
         if (!dflash_tap_layers_.empty())
             dflash_tap_ = b.take<float>((uint64_t) dflash_tap_layers_.size() * T * N);
+        if (!dfly_qsa_tap_layers_.empty())
+            dfly_sel_tap_ = b.take<int32_t>((uint64_t) dfly_qsa_tap_layers_.size() * T * (uint64_t) cap_);
         R_anchor_ = b.take<float>(LT * HC * N); R_mprev_ = b.take<float>(LT * HC * N);
         R_mfirst_ = b.take<float>((loop_ && lp_->config().cd_needs_mfirst()) ? LT * HC * N : 0);
         float* const sc = b.take<float>(lsf.total());   // null on the counting pass

@@ -23,4 +23,11 @@ void q80_screen_pack(const void* head_q8_0, int n_in, int64_t n_rows, void* scre
 void q80_screen_top1(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows,
                      void* scratch, int32_t* out_id, void* stream, float* out_logit = nullptr);
 
+/// Scratch bytes for batched top-1 screening across `batch` activation rows.
+size_t q80_screen_batch_scratch_bytes(int64_t n_rows, int batch);
+
+/// Batched top-1 screening: computes exact Q8_0 argmax for `batch` rows in x_q8_1, reading the 2-bit screen once.
+void q80_screen_top1_batch(const void* screen, const void* head_q8_0, const void* x_q8_1, int n_in, int64_t n_rows,
+                           int batch, void* scratch, int32_t* out_ids, void* stream, float* out_logits = nullptr);
+
 }  // namespace basalt::kernels

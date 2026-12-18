@@ -252,6 +252,8 @@ public:
     virtual Result prepare() { return {}; }
     /// The prompt is read: workspaces a part kept with `more` go back.
     virtual void end_prompt() {}
+    /// Called after a measured decode turn finishes and DONE/BDONE is emitted (for deferred diagnostic readback).
+    virtual void on_turn_complete(uint64_t req_id) { (void) req_id; }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
     /// Whether a slot's request may carry a logit bias beside other slots' windows (each slot's own bias applies to its windows).

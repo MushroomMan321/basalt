@@ -65,6 +65,149 @@ bool QfnEngine::df2_commit_flush(std::string& e) {
     return true;
 }
 
+bool QfnEngine::dfly_wait_done(std::string& e) {
+    if (!dfly_qsa_on) return true;
+    if (dfly_qsa_runner.has_pending_graph()) {
+        int ignored_n = 0;
+        if (!dfly_qsa_runner.draft_end(solo_draft_, solo_conf_, S - 1, ignored_n, dfly_stream_, e)) return false;
+        dfly_done_armed_ = false;
+        return true;
+    }
+    if (!dfly_done_armed_) return true;
+    if (cudaStreamWaitEvent(ver.stream(), dfly_done_ev_, 0) != cudaSuccess) {
+        e = std::string("dfly2-qsa done wait: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    dfly_done_armed_ = false;
+    return true;
+}
+
+bool QfnEngine::dfly_capture_row(int b, int ver_row, int64_t committed_pos, std::string& e) {
+    if (!dfly_qsa_on || (size_t) b >= dfly_qsa_slots.size()) return true;
+    const float* hm = ver.head_mixed();
+    if (hm == nullptr) {
+        e = "qwen4exp dfly2-qsa: verifier head_mixed is null";
+        return false;
+    }
+    const int64_t cap = ver.dfly_qsa_sel_cap();
+    const int32_t* sel_rows[kDflyQsaLayers] = {};
+    for (int i = 0; i < kDflyQsaLayers; ++i) {
+        const int32_t* base = ver.dfly_qsa_sel_tap(i);
+        if (base == nullptr) {
+            e = "qwen4exp dfly2-qsa: verifier sel tap missing";
+            return false;
+        }
+        sel_rows[i] = base + (size_t) ver_row * (size_t) cap;
+    }
+    return dfly_qsa_slots[(size_t) b].capture_verify_row(hm + (size_t) ver_row * (size_t) g.n_embd,
+                                                         sel_rows, committed_pos, ver.stream(), e);
+}
+
+void QfnEngine::dfly_invalidate_slot(int b) {
+    if (!dfly_qsa_on) return;
+    if (dfly_stream_ != nullptr) {
+        const basalt::core::OnDevice on0(0);
+        (void) cudaStreamSynchronize(dfly_stream_);
+    }
+    dfly_qsa_runner.clear_pending_graph();
+    dfly_done_armed_ = false;
+    if (b >= 0 && (size_t) b < dfly_qsa_slots.size()) dfly_qsa_slots[(size_t) b].invalidate();
+}
+
+void QfnEngine::dfly_timing_on_prompt_end() {
+    if (!dfly_timing_.enabled()) return;
+    if (dfly_timing_.recorded_windows() > 0 || dfly_timing_.overflow_windows() > 0) {
+        dfly_timing_on_turn_end(0, "prompt_boundary");
+    }
+}
+
+void QfnEngine::dfly_timing_on_turn_end(uint64_t req_id, const char* trigger) {
+    // Emit host-only DFly2 trunk dispatch proof outside timed work (after DONE/BDONE and at clean shutdown),
+    // identically whether decode timers are enabled or disabled. Zero extra GPU ops.
+    if (dfly_qsa_on && dfly_qsa_runner.on()) {
+        const bool is_exit = (trigger != nullptr && std::strcmp(trigger, "exit") == 0);
+        const DflyQsaTrunkStats turn_st = dfly_qsa_runner.take_turn_trunk_stats();
+        const DflyQsaLinearStats turn_lin = dfly_qsa_runner.take_turn_linear_stats();
+        const bool emit_trunk = turn_st.total_calls() > 0 || turn_st.draft_windows > 0;
+        const bool emit_lin = dfly_qsa_w.nvfp4_cfg().any() && (turn_lin.total_matrices() > 0 || turn_lin.draft_windows > 0);
+        if (emit_trunk || emit_lin) {
+            const char* scope = is_exit ? "exit_turn" : (trigger != nullptr ? trigger : "turn_done");
+            const uint64_t rid = req_id > 0 ? req_id : (dfly_timing_.enabled() ? (dfly_req_seq_ > 0 ? dfly_req_seq_ : 1) : ++dfly_req_seq_);
+            if (emit_trunk) {
+                const std::string line = dfly2_qsa_format_trunk_dispatch_line(
+                    scope, rid, dfly_qsa_runner.trunk_attn_opt(), turn_st);
+                basalt::log::info("basalt dfly2-trunk", "%s", line.c_str());
+            }
+            if (emit_lin) {
+                const std::string lline = dfly2_qsa_format_linear_dispatch_line(
+                    scope, rid, dfly_qsa_w.nvfp4_pack_stats(), turn_lin);
+                basalt::log::info("basalt dfly2-nvfp4", "%s", lline.c_str());
+            }
+        }
+        if (is_exit) {
+            const auto& hs = dfly_qsa_runner.head_stats();
+            basalt::log::info("basalt dfly2-head",
+                              "DFLY2_HEAD_DISPATCH attention=%lld grouped=%lld clipped=%lld projected=%lld screened=%lld",
+                              (long long) hs.attention, (long long) hs.grouped, (long long) hs.clipped,
+                              (long long) hs.projected, (long long) hs.screened);
+            if (hs.q4_lm)
+                basalt::log::info("basalt dfly2-head", "DFLY2_Q4_LM_HEAD projected=%lld", (long long) hs.q4_lm);
+            if (hs.nvfp4_lm)
+                basalt::log::info("basalt dfly2-head", "DFLY2_NVFP4_LM_HEAD projected=%lld", (long long) hs.nvfp4_lm);
+            const std::string cum_line = dfly2_qsa_format_trunk_dispatch_line(
+                "shutdown", 0, dfly_qsa_runner.trunk_attn_opt(), dfly_qsa_runner.trunk_stats());
+            basalt::log::info("basalt dfly2-trunk", "%s", cum_line.c_str());
+            if (dfly_qsa_w.nvfp4_cfg().any()) {
+                const std::string cum_lin = dfly2_qsa_format_linear_dispatch_line(
+                    "shutdown", 0, dfly_qsa_w.nvfp4_pack_stats(), dfly_qsa_runner.linear_stats());
+                basalt::log::info("basalt dfly2-nvfp4", "%s", cum_lin.c_str());
+            }
+        }
+    }
+    if (!dfly_timing_.enabled()) return;
+    if (dfly_timing_.recorded_windows() == 0 && dfly_timing_.overflow_windows() == 0) {
+        if (req_id > 0) {
+            dfly_req_seq_ = req_id + 1;
+            dfly_timing_.begin_request(dfly_req_seq_);
+        }
+        return;
+    }
+    std::vector<void*> streams;
+    if (ver.stream() != nullptr) streams.push_back(static_cast<void*>(ver.stream()));
+    if (ver.commit_stream() != nullptr) streams.push_back(static_cast<void*>(ver.commit_stream()));
+    if (dfly_stream_ != nullptr) streams.push_back(static_cast<void*>(dfly_stream_));
+    (void) dfly_timing_.flush(trigger, streams);
+    dfly_req_seq_ = req_id > 0 ? (req_id + 1) : (dfly_req_seq_ + 1);
+    dfly_timing_.begin_request(dfly_req_seq_);
+}
+
+bool QfnEngine::parity_logits_write(int slot, int64_t pos, int32_t in_tok, int32_t out_tok, int ver_row, std::string& e) {
+    if (parity_logits_f_ == nullptr) return true;
+    if (parity_logits_buf_.size() != (size_t) n_vocab) parity_logits_buf_.resize((size_t) n_vocab);
+    if (!ver.copy_logits(ver_row, parity_logits_buf_.data())) {
+        e = "parity-logits: exact head logits read failed";
+        return false;
+    }
+    struct Header {
+        uint32_t magic;
+        uint32_t version;
+        int32_t slot;
+        int32_t input_token;
+        int32_t token_id;
+        int32_t vocab_size;
+        int64_t position;
+    };
+    static_assert(sizeof(Header) == 32, "BPLT header must be 32 bytes");
+    const Header hdr{0x544C5042u, 1u, slot, in_tok, out_tok, (int32_t) n_vocab, pos};
+    if (std::fwrite(&hdr, sizeof hdr, 1, parity_logits_f_) != 1 ||
+        std::fwrite(parity_logits_buf_.data(), sizeof(float), (size_t) n_vocab, parity_logits_f_) != (size_t) n_vocab ||
+        std::fflush(parity_logits_f_) != 0) {
+        e = "parity-logits: write failed";
+        return false;
+    }
+    return true;
+}
+
 void QfnEngine::solo_leave(std::string& e) {
     (void) df2_commit_flush(e);
     if (solo_bound_ == nullptr) return;
@@ -85,6 +228,8 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     constexpr int MR = basalt::kernels::kVerifySegMaxT;
     std::string e;
     if (r.n_tokens < 1 || r.n_tokens > MR) return {Status::Error, "a window of " + std::to_string(r.n_tokens) + " rows"};
+    const bool dtiming = dfly_qsa_on && dfly_timing_.enabled() && !in_read_windows_;
+    if (dtiming) dfly_timing_.begin_window(false, b, 1, r.pos, r.n_tokens, dfly_qsa_w.dims().conf_clip);
     if (r.pos == 0 && !zero_slot(b, e)) return {Status::Error, e};
     if (bslot_ss.empty()) {   // a start without slots has no round to run these
         if (mtp_on && !mtp.use_main(e)) return {Status::Error, e};
@@ -133,6 +278,7 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
             df2_tap_armed_ = false;
         }
     }
+    if (dfly_qsa_on && !dfly_wait_done(e)) return {Status::Error, e};
     {   // the slot's rows of the image position table, as its batch windows read them; a solo request drafts on the
         // main sequence, which takes the same rows
         const int32_t ro = vis_rope_offset(b);
@@ -145,11 +291,14 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     drive.d.failed = false;
     if (!ver.run(r.n_tokens, r.tokens, r.pos, win_pool_fn, win_pool_user, solo_out, e) || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+        if (dtiming) dfly_timing_.finish_window();
         return {Status::Error, e};
     }
+    if (dtiming) dfly_timing_.end_verify(ver.last_exec_info());
     solo_T_ = r.n_tokens;
     solo_pos_ = r.pos;
     solo_own_ = r.drawn_drafts;
+    std::copy(r.tokens, r.tokens + r.n_tokens, solo_tok_);
     if (r.row_tokens != nullptr) std::copy(solo_out, solo_out + r.n_tokens, r.row_tokens);
     if (r.next_token != nullptr) *r.next_token = solo_out[r.n_tokens - 1];
     if (r.logits != nullptr && !ver.copy_logits(r.n_tokens - 1, r.logits)) return {Status::Error, "qwen4exp: the logits read failed"};
@@ -160,11 +309,46 @@ Result QfnEngine::solo_window(int b, const basalt::model::DecodeRequest& r) {
 // drafts' kernels are launched (solo_draft), or before whatever needs it first, so the draft runs ahead of it
 Result QfnEngine::solo_kept(int keep) {
     std::string e;
+    const bool dtiming = dfly_qsa_on && dfly_timing_.enabled() && !in_read_windows_;
+    if (dtiming) dfly_timing_.begin_kept(keep);
     solo_kept_ = keep;
     if (solo_T_ > 1 && solo_own_) solo_cum_.observe(solo_conf_, solo_T_ - 1, keep - 1);
+    const int b = std::max(0, solo_b_);
+    if (parity_logits_f_ != nullptr && !in_read_windows_) {
+        for (int i = 0; i < keep; ++i) {
+            if (!parity_logits_write(b, solo_pos_ + i, solo_tok_[i], solo_out[i], i, e))
+                return {Status::Error, e};
+        }
+    }
+    if (dfly_qsa_on) {
+        if (solo_T_ > 1 && solo_own_ && (size_t) b < dfly_qsa_slots.size()) {
+            dfly_qsa_slots[(size_t) b].observe_kept(keep, solo_T_ - 1);
+        }
+        if (keep > 0) {
+            const int64_t t_tap0 = dtiming ? dfly_timing_.now_ns() : 0;
+            if (dtiming) dfly_timing_.record_event(DflyEventSlot::kTapCopyStart, ver.stream());
+            if (!dfly_capture_row(b, keep - 1, solo_pos_ + keep - 1, e)) return {Status::Error, e};
+            if (dtiming) {
+                dfly_timing_.record_event(DflyEventSlot::kTapCopyEnd, ver.stream());
+                if (auto* w = dfly_timing_.current())
+                    w->host_tap_copy_launch_ms += static_cast<double>(dfly_timing_.now_ns() - t_tap0) * 1e-6;
+            }
+        } else {
+            dfly_invalidate_slot(b);
+        }
+        if (cudaEventRecord(dfly_verify_ev_, ver.stream()) != cudaSuccess) {
+            return {Status::Error, std::string("dfly2-qsa verify event: ") + cudaGetErrorString(cudaGetLastError())};
+        }
+    }
     // the block drafter's context takes every window's kept rows, drafted after or not
     if (df_on && !dflash2.commit(0, solo_b_ >= 0 ? solo_b_ : 0, 0, keep, solo_pos_, ver.stream(), e)) return {Status::Error, e};
+    const int64_t t_cm0 = dtiming ? dfly_timing_.now_ns() : 0;
     if (!ver.commit_defer(keep, e)) return {Status::Error, e};
+    if (dtiming) {
+        if (auto* w = dfly_timing_.current())
+            w->host_commit_launch_ms += static_cast<double>(dfly_timing_.now_ns() - t_cm0) * 1e-6;
+        dfly_timing_.end_kept(true, ver.commit_async_mode());
+    }
     if (df2_on) {
         if (!df2_commit_flush(e)) return {Status::Error, e};
         df2_defer_b_ = std::max(0, solo_b_);
@@ -180,6 +364,62 @@ Result QfnEngine::solo_draft(int32_t anchor, int64_t pos, int n) {
     std::string e;
     solo_n_ = 0;
     if (df_on) return solo_draft_block(anchor, pos);
+    if (dfly_qsa_on) {
+        if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
+        const int b = std::max(0, solo_b_);
+        const int want = (df2_solo_drafts_ > 0 && ver.all_resident()) ? (S - 1) : (n > 0 ? std::min(n, S - 1) : (S - 1));
+        const bool dtiming = dfly_timing_.enabled() && !in_read_windows_;
+        if (dtiming) dfly_timing_.begin_draft(want, 1);
+        if (cudaStreamWaitEvent(dfly_stream_, dfly_verify_ev_, 0) != cudaSuccess) {
+            std::string ce;
+            (void) ver.commit_flush(ce);
+            if (dtiming) dfly_timing_.finish_window();
+            return {Status::Error, std::string("dfly2-qsa wait verify: ") + cudaGetErrorString(cudaGetLastError())};
+        }
+        const bool tap_ok = dfly_qsa_slots[(size_t) b].valid_for(pos);
+        if (!tap_ok) {
+            ++dfly_tap_misses_;
+            basalt::log::warn("basalt serve", "dfly2-qsa: slot %d missing committed tap for pos %lld (miss #%lld)",
+                              b, (long long) pos, (long long) dfly_tap_misses_);
+        }
+        const bool will_run_draft = tap_ok && want > 0 && pos > 0;
+        if (dtiming && will_run_draft) dfly_timing_.record_event(DflyEventSlot::kDraftStart, dfly_stream_);
+        // Launch DFly2 draft graph BEFORE ver.commit_flush so gdn_commit overlaps concurrently on commit_stream
+        // (matching DFlash2's commit/draft overlap; QSA KV pools are read-only and disjoint from commit_layers).
+        if (!dfly_qsa_runner.draft_begin(dfly_qsa_slots[(size_t) b], anchor, pos, want, slot_state(b),
+                                         vis_rope_offset(b), dfly_stream_, solo_draft_, solo_conf_, solo_n_, e)) {
+            std::string ce;
+            (void) ver.commit_flush(ce);
+            if (dtiming) dfly_timing_.finish_window();
+            return {Status::Error, e};
+        }
+        const int64_t t_cf0 = dtiming ? dfly_timing_.now_ns() : 0;
+        std::string ce;
+        if (!ver.commit_flush(ce)) {
+            if (dtiming) dfly_timing_.finish_window();
+            return {Status::Error, ce};
+        }
+        if (solo_hook_ != nullptr) (*solo_hook_)();
+        if (dtiming) {
+            if (auto* w = dfly_timing_.current())
+                w->host_draft_commit_flush_ms += static_cast<double>(dfly_timing_.now_ns() - t_cf0) * 1e-6;
+        }
+        if (!dfly_qsa_runner.has_pending_graph()) {
+            if (dtiming && will_run_draft) dfly_timing_.record_event(DflyEventSlot::kDraftEnd, dfly_stream_);
+            if (cudaEventRecord(dfly_done_ev_, dfly_stream_) != cudaSuccess) {
+                if (dtiming) dfly_timing_.finish_window();
+                return {Status::Error, std::string("dfly2-qsa done event: ") + cudaGetErrorString(cudaGetLastError())};
+            }
+            dfly_done_armed_ = true;
+            if (dtiming) {
+                dfly_timing_.end_draft(solo_n_, tap_ok, will_run_draft,
+                                       will_run_draft ? "eager_ungraphed" : "skipped",
+                                       will_run_draft ? "dfly2_qsa_runner_eager_serial_head_sync" : "tap_invalid_or_pos0");
+                dfly_timing_.finish_window();
+            }
+        }
+        return {};
+    }
     if (df2_on) {
         if (pos != solo_pos_ + solo_kept_) return {Status::Error, "qwen4exp: drafts after a window the session did not keep"};
         const int b = std::max(0, solo_b_);
@@ -244,6 +484,14 @@ Result QfnEngine::solo_draft_block(int32_t anchor, int64_t pos) {
 }
 
 Result QfnEngine::solo_draft_end(int32_t* ids, float* conf, int max_n, int& n) {
+    if (dfly_qsa_on && dfly_qsa_runner.has_pending_graph()) {
+        std::string e;
+        if (!dfly_qsa_runner.draft_end(ids, conf, max_n, n, dfly_stream_, e))
+            return {Status::Error, e};
+        // draft_end synchronized dfly_stream_: all DFly2 reads are complete.
+        dfly_done_armed_ = false;
+        return {};
+    }
     if (df2_on) {
         const int b = std::max(0, solo_b_);
         const bool will_sync = df2_hooks[(size_t) b].has_pending();

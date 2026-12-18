@@ -135,14 +135,48 @@ bool QfnEngine::vram_reserve(int64_t mib, int64_t& slots_now, std::string& e) {
     return ok;
 }
 
+void QfnEngine::free_own_all() {
+    for (PfPart& p : pf_parts) {
+        if (p.own == nullptr) continue;
+        const basalt::core::OnDevice on(p.dev);
+        (void) cudaDeviceSynchronize();
+        (void) cudaFree(p.own);
+        p.own = nullptr;
+        p.own_bytes = 0;
+        p.own_now = false;
+        p.first_now = -1;
+    }
+}
+
+uint64_t QfnEngine::own_cached_bytes() const {
+    uint64_t total = 0;
+    for (const PfPart& p : pf_parts) total += p.own_bytes;
+    return total;
+}
+
 QfnEngine::~QfnEngine() {
     if (ba_job) { ba_thr.join(); ba_job = false; }
     {
         const basalt::core::OnDevice on0(0);
         if (adapt_stream != nullptr) (void) cudaStreamSynchronize(adapt_stream);
         (void) cudaDeviceSynchronize();
+        if (df2_prompt_tap_ != nullptr) {
+            if (df2_prompt_pinned_) cudaFreeHost(df2_prompt_host_);
+            else cudaFree(df2_prompt_tap_);
+            df2_prompt_tap_ = nullptr;
+            df2_prompt_host_ = nullptr;
+            df2_prompt_cap_ = 0;
+            df2_prompt_pinned_ = false;
+        }
         if (df2_tap_done_ != nullptr) { cudaEventDestroy(df2_tap_done_); df2_tap_done_ = nullptr; }
         if (df2_stream_ != nullptr) { cudaStreamDestroy(df2_stream_); df2_stream_ = nullptr; }
+        ver.set_dfly_timing(nullptr);
+        dfly_qsa_runner.set_timing(nullptr);
+        dfly_timing_.release();
+        if (dfly_done_ev_ != nullptr) { cudaEventDestroy(dfly_done_ev_); dfly_done_ev_ = nullptr; }
+        if (dfly_verify_ev_ != nullptr) { cudaEventDestroy(dfly_verify_ev_); dfly_verify_ev_ = nullptr; }
+        if (dfly_stream_ != nullptr) { cudaStreamDestroy(dfly_stream_); dfly_stream_ = nullptr; }
+        if (parity_logits_f_ != nullptr) { std::fclose(parity_logits_f_); parity_logits_f_ = nullptr; }
         if (adapt_ev != nullptr) { cudaEventDestroy(adapt_ev); adapt_ev = nullptr; }
         if (p2p_ev != nullptr) { cudaEventDestroy(p2p_ev); p2p_ev = nullptr; }
         if (adapt_stream != nullptr) { cudaStreamDestroy(adapt_stream); adapt_stream = nullptr; }
@@ -179,6 +213,7 @@ QfnEngine::~QfnEngine() {
 }
 
 void QfnEngine::at_exit() {
+    dfly_timing_on_turn_end(0, "exit");
     if (ba_job) { ba_thr.join(); ba_job = false; }
     apply_pending(true);
     (void) xq_drain();
@@ -197,10 +232,16 @@ std::string QfnEngine::info_words() {
     const int64_t slots_all = gpu_slots();
     int64_t mib_all = mib_primary;
     for (const auto& st : stages) mib_all += (int64_t) (st->cache.bytes() >> 20);
-    char line[1200];
+    const char* active_drafter = dfly_qsa_on ? "dfly2-qsa"
+                                 : df2_on    ? "dflash2-nvfp4"
+                                 : df_on     ? "dflash2"
+                                 : mtp_on    ? "mtp"
+                                             : "plain";
+    char line[1400];
     std::snprintf(line, sizeof line,
                   "kv=%s kv_resident=%lld expert_slots=%lld expert_cache_mib=%lld "
                   "expert_slots_primary=%lld expert_cache_primary_mib=%lld spec=%d "
+                  "drafter=%s dfly2_block=%d dfly2_persistent_kv_bytes=0 dfly2_conf_clip=%.4f dfly2_tap_misses=%lld "
                   "mtp_max=%d lookup=%d vram_free_mib=%lld cvec=%s arena_mib=%lld pool_workers=%d pcie_frac=%.2f "
                   "conversation_cache_mib=%lld conversation_cache_slots=%d "
                   "conversation_cache_min_free_mib=%lld conversation_cache_min_tokens=%d tail_role_token=%lld vram_elastic=%d "
@@ -210,7 +251,12 @@ std::string QfnEngine::info_words() {
                                    ? ss.qsa_states[ss.qsa_primary()].n_slots * 4 : 0),
                   (long long) slots_all, (long long) mib_all,
                   (long long) slots_primary, (long long) mib_primary,
-                  o.spec, o.mtp_max_t,
+                  o.spec,
+                  active_drafter,
+                  dfly_qsa_on ? dfly_qsa_w.dims().block_size : 0,
+                  dfly_qsa_on ? (double) dfly_qsa_w.dims().conf_clip : 0.0,
+                  (long long) dfly_tap_misses_,
+                  o.mtp_max_t,
                   o.suffix_draft, (long long) (free_b >> 20), cvec_summary.c_str(),
                   (long long) ((o.mmap_experts ? src.resident_bytes() : basalt::kernels::cpu::expert_layout().total) >> 20),
                   pool.workers(), o.pcie_frac,

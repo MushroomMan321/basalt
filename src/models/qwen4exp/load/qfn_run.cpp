@@ -76,6 +76,7 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             cli::DrafterDefaultInputs din;
             din.drafter_given = !o.drafter.empty();
             din.dflash2_dir_given = !o.dflash2_dir.empty();
+            din.dfly2_qsa_given = !o.dfly2_qsa_path.empty();
             din.pack_has_dflash2 = !srcs.dflash2.empty();
             din.one_card = o.gpus.mode == basalt::program::GpuMode::One;
             din.serve = o.serve;
@@ -91,21 +92,23 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
         if (o.drafter == "dflash2-nvfp4" && o.dflash2_dir.empty() && srcs.dflash2.empty())
             return fatal_start_error(o.model + " has no dflash2 section (--drafter dflash2-nvfp4; or --dflash2 <dir>)");
         const bool nvfp4_df2 = o.df2_nvfp4();
+        const bool dfly_qsa = o.dfly_qsa();
         const bool one_card = o.gpus.mode == basalt::program::GpuMode::One;
-        const bool block = !nvfp4_df2 && !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
+        const bool block = !nvfp4_df2 && !dfly_qsa && !srcs.dflash2.empty() && o.gpus.mode != basalt::program::GpuMode::Split &&
                            (o.drafter == "dflash2" || (o.drafter.empty() && (one_card || !has_mtp)));
         if (o.drafter == "dflash2" && !block && !nvfp4_df2)
             return fatal_start_error(o.model + (srcs.dflash2.empty() ? " has no dflash2 section" : ": --drafter dflash2 runs without a layer split"));
         if (o.drafter == "mtp" && !has_mtp) return fatal_start_error(o.model + " has no MTP drafter");
         if (block) o.dflash2 = o.model;
-        else if (has_mtp && !nvfp4_df2) o.mtp = o.model;
+        else if (has_mtp && !nvfp4_df2 && !dfly_qsa) o.mtp = o.model;
         // --exp q80p_2048=1: a 2048-wide Q8_0 head in bit planes (q80p 4+4 screen, draft-seeded exact threshold).  The MTP
-        // draft head and the BF16 block drafter read the head's Q8_0 rows, so it stays off beside them.
+        // draft head, the BF16 block drafter and the BF16 DFly2-QSA drafter read the head's Q8_0 rows, so it stays off beside them.
         if (basalt::core::exp_flag("q80p_2048", 0.0) != 0.0) {
-            const bool q8_rows = !o.mtp.empty() || !o.dflash2.empty();
+            const bool q8_rows = !o.mtp.empty() || !o.dflash2.empty() || dfly_qsa;
             if (q8_rows)
                 basalt::log::warn("basalt", "--exp q80p_2048=1 ignored: the %s reads the head's Q8_0 rows",
-                                  o.mtp.empty() ? "BF16 DFlash 2 drafter" : "MTP draft head");
+                                  dfly_qsa ? "BF16 DFly2-QSA drafter"
+                                           : (o.mtp.empty() ? "BF16 DFlash 2 drafter" : "MTP draft head"));
             basalt::kernels::q80p_set_2048(!q8_rows);
         }
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one

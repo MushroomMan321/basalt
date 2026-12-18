@@ -34,4 +34,10 @@ inline double exp_flag(const char* name, double def = 0.0) {
     return it == m.end() ? def : it->second;
 }
 
+// True when experiment gate `name` was explicitly provided via --exp.
+inline bool exp_flag_set(const char* name) {
+    const auto& m = diagnostics().exp;
+    return m.find(name) != m.end();
+}
+
 }  // namespace basalt::core

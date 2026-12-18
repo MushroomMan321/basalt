@@ -53,7 +53,8 @@ add_library(model_qwen4exp_kernels STATIC
   src/models/qwen4exp/kernels/hc_fused.cu
   src/models/qwen4exp/kernels/hc_fused_a3b.cu
   src/models/qwen4exp/kernels/hc8_gr.cu
-  src/models/qwen4exp/kernels/dflash2_q4.cu)
+  src/models/qwen4exp/kernels/dflash2_q4.cu
+  src/models/qwen4exp/kernels/dfly2_qsa.cu)
 target_link_libraries(model_qwen4exp_kernels PUBLIC kernels kernels_cpu model_loop_kernels)
 
 # The composed layer: layer and session, the verify windows, the MTP drafter, the conversation state.
@@ -107,6 +108,10 @@ add_library(model_qwen4exp_engine STATIC src/models/qwen4exp/decode/layer.cpp sr
   src/models/qwen4exp/decode/mtp/stores.cpp
   src/models/qwen4exp/decode/mtp/batching.cpp
   src/models/qwen4exp/decode/dflash2_nvfp4.cpp
+  src/models/qwen4exp/decode/dfly2_qsa_meta.cpp
+  src/models/qwen4exp/decode/dfly2_qsa.cpp
+  src/models/qwen4exp/decode/dfly2_timing_core.cpp
+  src/models/qwen4exp/decode/dfly2_timing_cuda.cpp
   src/models/qwen4exp/conversation/conversation_snapshot.cpp
   src/models/qwen4exp/conversation/conversation_state.cpp)
 target_include_directories(model_qwen4exp_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

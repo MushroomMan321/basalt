@@ -171,10 +171,17 @@ int QfnEngine::init_verify() {
     drive.d.pcie_num = pinned_a3b ? 0 : pcie_num_of(o.pcie_frac);
     if (pinned_a3b) ver.set_staged_link(0);
     if (df2_on) ver.set_dflash_taps(df2_w.tap_layers());
+    if (dfly_qsa_on) ver.set_dfly_qsa_taps(dfly_qsa_w.target_layers_vec());
     int ver_max_t = std::max({o.spec, std::min(o.batch, basalt::kernels::kVerifyMaxT), 2});
     if (df2_on && o.batch > 0) {   // --exp df2_max_t: the NVFP4 DFlash 2 engine's batched windows (default 40 rows)
         const int df2_t = (int) basalt::core::exp_flag("df2_max_t", 40.0);
         ver_max_t = std::clamp(df2_t, ver_max_t, basalt::kernels::kVerifyMaxT);
+    }
+    if (dfly_qsa_on && o.batch > 0) {
+        const double def_cap = (o.batch > 8) ? 40.0 : (double) basalt::kernels::kVerifyMaxT;
+        const int cap_t = (int) basalt::core::exp_flag("dfly2_max_t", def_cap);
+        const int want_t = std::min(o.batch * o.spec, cap_t);
+        ver_max_t = std::clamp(want_t, ver_max_t, basalt::kernels::kVerifyMaxT);
     }
     if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, ver_max_t, err) ||
         (mtp_on && !mtp.bind(wt, multi_gpu ? &mtp_head : &native_head, ver.final_R_all(), err)) ||
@@ -223,7 +230,7 @@ int QfnEngine::capture_windows() {
         return 1;
     }
     S = o.spec;
-    S_mtp = df2_on ? S : (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S);   // the MTP's windows; suffixes go up to S
+    S_mtp = (df2_on || dfly_qsa_on) ? S : (o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S);   // the MTP's windows; suffixes go up to S
     if (mtp_on && (pipe_want || S_mtp < S)) mtp.set_max_drafts((pipe_on ? basalt::core::kMtpChainMax : S_mtp) - 1);
     if (mtp_on && !mtp.prewarm(err)) {
         basalt::log::error("basalt serve", "capturing the draft graphs failed: %s", err.c_str());

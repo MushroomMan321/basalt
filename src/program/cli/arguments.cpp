@@ -114,6 +114,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--diag-gpu-cut") o.diag_gpu_cut = std::atoi(next("--diag-gpu-cut"));
         else if (a == "--ppl-base") o.ppl_base = next("--ppl-base");
         else if (a == "--ppl-out") o.ppl_out = next("--ppl-out");
+        else if (a == "--parity-prefill-proof") o.parity_prefill_proof = true;
         else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
         else if (a == "--batch" && batches) { o.batch = std::atoi(next("--batch")); o.batch_given = true; }
         else if (a == "--slots" && batches) { o.batch = std::atoi(next("--slots")); o.batch_given = true; }   // the same as --batch

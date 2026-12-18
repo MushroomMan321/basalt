@@ -11,6 +11,7 @@
 #include "basalt/models/qwen4exp/options.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <sstream>
@@ -66,6 +67,18 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--spec-corrupt") o.spec_corrupt = std::atoi(args.next("--spec-corrupt"));
     else if (a == "--mtp-window") o.mtp_window = std::atoll(args.next("--mtp-window"));
     else if (a == "--dflash2") o.dflash2_dir = args.next("--dflash2");
+    else if (a == "--dfly2-qsa") o.dfly2_qsa_path = args.next("--dfly2-qsa");
+    else if (a == "--dfly2-conf-clip") {
+        const char* raw = args.next("--dfly2-conf-clip");
+        char* end = nullptr;
+        const float v = std::strtof(raw, &end);
+        if (end == raw || *end != '\0' || !std::isfinite(v) || v < 0.0f || v > 1.0f) {
+            basalt::log::error("basalt", "--dfly2-conf-clip: threshold must be finite in [0, 1] (0 = off)");
+            { code = 2; return true; }
+        }
+        o.dfly2_conf_clip = v;
+    }
+    else if (a == "--parity-logits") o.parity_logits = args.next("--parity-logits");
     else if (a == "--adapt-every") { o.adapt_every = std::atoi(args.next("--adapt-every")); o.adapt_every_given = true; }
     else if (a == "--adapt-decay") { o.adapt_decay = (float) std::atof(args.next("--adapt-decay")); o.adapt_decay_set = true; }
     else if (a == "--prefill-cpu-share") o.prefill_cpu_share = std::atof(args.next("--prefill-cpu-share"));
@@ -85,8 +98,8 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
     else if (a == "--suffix-draft") o.suffix_draft = std::max(0, std::atoi(args.next("--suffix-draft")));
     else if (a == "--drafter") {
         o.drafter = args.next("--drafter");
-        if (o.drafter != "mtp" && o.drafter != "dflash2" && o.drafter != "dflash2-nvfp4") {
-            basalt::log::error("basalt", "--drafter: mtp, dflash2 or dflash2-nvfp4");
+        if (o.drafter != "mtp" && o.drafter != "dflash2" && o.drafter != "dflash2-nvfp4" && o.drafter != "dfly2-qsa") {
+            basalt::log::error("basalt", "--drafter: mtp, dflash2, dflash2-nvfp4 or dfly2-qsa");
             { code = 2; return true; }
         }
     }
@@ -172,6 +185,24 @@ bool parse_flag(const std::string& a, model::FlagArgs& args, Options& o, int& co
 std::optional<int> finish_flags(Options& o) {
     if (o.diag_gpu_check) {
         basalt::log::error("basalt generate", "--diag-gpu-check does not run in Qwen3.8-Flash-Next's serving engine; tools/gpu_identity.py compares its greedy tokens");
+        return 2;
+    }
+    if (o.drafter == "dfly2-qsa" && o.dfly2_qsa_path.empty()) {
+        basalt::log::error("basalt", "--drafter dfly2-qsa requires --dfly2-qsa <path>");
+        return 2;
+    }
+    if (!o.dfly2_qsa_path.empty()) {
+        if (!o.dflash2_dir.empty()) {
+            basalt::log::error("basalt", "--dfly2-qsa and --dflash2 are mutually exclusive");
+            return 2;
+        }
+        if (!o.drafter.empty() && o.drafter != "dfly2-qsa") {
+            basalt::log::error("basalt", "--dfly2-qsa conflicts with --drafter %s", o.drafter.c_str());
+            return 2;
+        }
+    }
+    if (o.dfly2_conf_clip > 0.0f && o.dfly2_qsa_path.empty()) {
+        basalt::log::error("basalt", "--dfly2-conf-clip requires --dfly2-qsa <path>");
         return 2;
     }
     if (o.diag_batch_check) o.serve = true;   // the batch slots exist in the serving engine, which runs the check

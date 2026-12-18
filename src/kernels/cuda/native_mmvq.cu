@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 #include "basalt/kernels/native_mmvq.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/kernels/dp4a.hpp"
 #include "basalt/kernels/packed_byte.hpp"
@@ -1280,13 +1281,79 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
 
 // Tiles of MAX_NCOLS columns side by side (blockIdx.y: tile): each tile is native_mmvq_multi_kernel's exact layout on
 // its columns, so every column keeps a single-column call's bits; ROWS rows a block read each column once per block.
+// When ncols is not a multiple of MAX_NCOLS, the last tile computes only the remaining active columns in the same launch
+// while sharing the single 6 KiB partial reduction buffer.
 template<typename F, int ROWS>
 __launch_bounds__(WARPS * WARP, (ROWS <= 2 ? 4 : 1))
 __global__ void native_mmvq_tiles_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
-                                         float* __restrict__ y, int n_in, int n_out) {
+                                         float* __restrict__ y, int n_in, int n_out, int ncols) {
+    constexpr int NCOLS = MAX_NCOLS;
+    constexpr int NW = WARPS;
+    constexpr int BPI = F::BPI * NW / WARPS;
     const std::size_t tile = blockIdx.y;
-    mmvq_multi_body<F, MAX_NCOLS, WARPS, ROWS>(w, x + tile * MAX_NCOLS * (n_in / Q8K), y + tile * MAX_NCOLS * n_out,
-                                               n_in, n_out, int(blockIdx.x));
+    const int rem = ncols - int(tile) * MAX_NCOLS;
+    if (rem <= 0) return;
+    const Q81Block* xt = x + tile * MAX_NCOLS * (n_in / Q8K);
+    float* yt = y + tile * MAX_NCOLS * n_out;
+    const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
+    const int row0 = ROWS * int(blockIdx.x);
+    const int blocks_per_row = n_in / F::DIV;
+    pdl_wait();
+    const int x_stride = n_in / Q8K;
+    float tmp[NCOLS][ROWS] = {};
+    if (rem >= NCOLS) {
+        for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += BPI) {
+            const int kby = kbx * F::KBY;
+            const int kqs = F::kqs(tid);
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                    const typename F::W wv = F::load(w + block, kqs);
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j)
+                        tmp[j][i] += F::apply(wv, xt + std::size_t(j) * x_stride + kby, kqs);
+                }
+            }
+        }
+    } else {
+        for (int kbx = tid / F::T; kbx < blocks_per_row; kbx += BPI) {
+            const int kby = kbx * F::KBY;
+            const int kqs = F::kqs(tid);
+#pragma unroll
+            for (int i = 0; i < ROWS; ++i) {
+                if (row0 + i < n_out) {
+                    const std::size_t block = std::size_t(row0 + i) * blocks_per_row + kbx;
+                    const typename F::W wv = F::load(w + block, kqs);
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j)
+                        if (j < rem) tmp[j][i] += F::apply(wv, xt + std::size_t(j) * x_stride + kby, kqs);
+                }
+            }
+        }
+    }
+    __shared__ float partial[NW - 1 > 0 ? NW - 1 : 1][NCOLS][ROWS][WARP];
+    if (threadIdx.y > 0) {
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+            if (j < rem) {
+#pragma unroll
+                for (int i = 0; i < ROWS; ++i) partial[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
+            }
+    }
+    __syncthreads();
+    if (threadIdx.y > 0) return;
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        if (j >= rem) break;
+#pragma unroll
+        for (int i = 0; i < ROWS; ++i) {
+#pragma unroll
+            for (int l = 0; l < NW - 1; ++l) tmp[j][i] += partial[l][j][i][threadIdx.x];
+            tmp[j][i] = warp_sum(tmp[j][i]);
+            if (threadIdx.x == i && row0 + i < n_out) yt[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
+        }
+    }
 }
 
 template<typename F, int NCOLS>
@@ -1745,6 +1812,25 @@ int mmvq_mma_sms() {
     }
     return v > 0 ? v : 0;
 }
+
+bool mmvq_is_sm121() {
+    static std::atomic<int> known[64];   // 0 unknown, -1 no, 1 yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int v = known[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int major = 0, minor = 0;
+        const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!q) (void) cudaGetLastError();
+        v = (q && major == 12 && minor == 1) ? 1 : -1;
+        known[dev].store(v, std::memory_order_release);
+    }
+    return v > 0;
+}
 // 32 rows per block while that still gives every SM a block, else 16
 void launch_iq4_xs_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, int sms,
                        cudaStream_t s) {
@@ -1880,6 +1966,132 @@ __global__ void __launch_bounds__(256) native_q80_mma_kernel(const Q80Block* __r
     q80_mma_body(w, x, y, n_in, n_out, ncols, int(blockIdx.x));
 }
 
+__device__ __forceinline__ void q80_ld_v8_evict(const void* p, uint32_t (&r)[8]) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        "ld.global.L1::no_allocate.L2::evict_first.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+        : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7])
+        : "l"(p));
+#else
+    const uint4* q = reinterpret_cast<const uint4*>(p);
+    const uint4 a = __ldcs(q), b = __ldcs(q + 1);
+    r[0] = a.x; r[1] = a.y; r[2] = a.z; r[3] = a.w;
+    r[4] = b.x; r[5] = b.y; r[6] = b.z; r[7] = b.w;
+#endif
+}
+
+// 2048-wide Q8_0 MMA staged into shared memory via 256-bit streaming loads (each row is 64 * 34 = 2176 B = 68 * 32 B).
+// Stages constant weights before pdl_wait and reuses the same 34,816 B shared buffer for the butterfly reduction.
+__device__ __forceinline__ void q80_mma_v8_2048_body(const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                                     float* __restrict__ y, int n_out, int ncols, int bx) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NB = 64;
+    constexpr int ROW_B = NB * 34;
+    constexpr int ROW_V8 = ROW_B / 32;
+    constexpr int TILE_V8 = 16 * ROW_V8;
+    __shared__ alignas(32) uint8_t sm_w[16 * ROW_B];
+    const int tid = int(threadIdx.x), wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int row0 = bx * 16;
+    const uint8_t* gbase = reinterpret_cast<const uint8_t*>(w) + (size_t) row0 * ROW_B;
+    if (row0 + 16 <= n_out) {
+#pragma unroll
+        for (int i = tid; i < TILE_V8; i += 256) {
+            uint32_t r[8];
+            q80_ld_v8_evict(gbase + (size_t) i * 32, r);
+            *reinterpret_cast<uint4*>(sm_w + i * 32) = make_uint4(r[0], r[1], r[2], r[3]);
+            *reinterpret_cast<uint4*>(sm_w + i * 32 + 16) = make_uint4(r[4], r[5], r[6], r[7]);
+        }
+    } else {
+        for (int i = tid; i < TILE_V8; i += 256) {
+            const int rr = i / ROW_V8;
+            const int cc = i - rr * ROW_V8;
+            const int gr = min(row0 + rr, n_out - 1);
+            uint32_t r[8];
+            q80_ld_v8_evict(reinterpret_cast<const uint8_t*>(w) + (size_t) gr * ROW_B + cc * 32, r);
+            *reinterpret_cast<uint4*>(sm_w + i * 32) = make_uint4(r[0], r[1], r[2], r[3]);
+            *reinterpret_cast<uint4*>(sm_w + i * 32 + 16) = make_uint4(r[4], r[5], r[6], r[7]);
+        }
+    }
+    pdl_launch_dependents();
+    pdl_wait();
+    __syncthreads();
+
+    const Q80Block* wa = reinterpret_cast<const Q80Block*>(sm_w + g * ROW_B);
+    const Q80Block* wb = reinterpret_cast<const Q80Block*>(sm_w + (g + 8) * ROW_B);
+    const Q81Block* xg = x + (size_t) min(g, ncols - 1) * NB;
+    const Q81Block* xc0 = x + (size_t) min(2 * t, ncols - 1) * NB;
+    const Q81Block* xc1 = x + (size_t) min(2 * t + 1, ncols - 1) * NB;
+    float v[4][4];
+    const bool lo = t < 2;
+#pragma unroll
+    for (int yy = 0; yy < 4; ++yy) {
+        float acc[4][4] = {};
+        const int c = 8 * yy + wp;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int kbx = c + 32 * j;
+            const int a0 = load_int_b2(wa[kbx].qs, t);
+            const int a2 = load_int_b2(wa[kbx].qs, 4 + t);
+            const int a1 = load_int_b2(wb[kbx].qs, t);
+            const int a3 = load_int_b2(wb[kbx].qs, 4 + t);
+            const float da = wa[kbx].d;
+            const float db = wb[kbx].d;
+            const uint32_t b0 = g < ncols ? (uint32_t) reinterpret_cast<const int*>(xg[kbx].qs)[t] : 0u;
+            const uint32_t b1 = g < ncols ? (uint32_t) reinterpret_cast<const int*>(xg[kbx].qs)[4 + t] : 0u;
+            const float dx0 = __low2float(xc0[kbx].ds), dx1 = __low2float(xc1[kbx].ds);
+#pragma unroll
+            for (int grp = 0; grp < 4; ++grp) {
+                const bool mine = (grp & 1) ? !lo : lo, hi = grp >= 2;
+                const uint32_t m0 = mine && !hi ? (uint32_t) a0 : 0u, m1 = mine && !hi ? (uint32_t) a1 : 0u;
+                const uint32_t m2 = mine && hi ? (uint32_t) a2 : 0u, m3 = mine && hi ? (uint32_t) a3 : 0u;
+                int si[4];
+                qm_mma(si, m0, m1, m2, m3, b0, b1);
+                acc[grp][0] += da * dx0 * float(si[0]);
+                acc[grp][1] += da * dx1 * float(si[1]);
+                acc[grp][2] += db * dx0 * float(si[2]);
+                acc[grp][3] += db * dx1 * float(si[3]);
+            }
+        }
+#pragma unroll
+        for (int a = 0; a < 4; ++a)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) v[a][q] = yy == 0 ? acc[a][q] : v[a][q] + acc[a][q];
+    }
+    __syncthreads();
+    float* s_part = reinterpret_cast<float*>(sm_w);
+#pragma unroll
+    for (int grp = 0; grp < 4; ++grp)
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const int row = g + 8 * (q >> 1), col = 2 * t + (q & 1);
+            s_part[(col * 16 + row) * 33 + 4 * wp + grp] = v[grp][q];
+        }
+    __syncthreads();
+    if (tid < 16 * ncols) {
+        const int row = tid % 16, col = tid / 16;
+        const float* p = s_part + (col * 16 + row) * 33;
+        float r16[16], r8[8], r4[4];
+#pragma unroll
+        for (int L = 0; L < 16; ++L) r16[L] = p[L] + p[L + 16];
+#pragma unroll
+        for (int L = 0; L < 8; ++L) r8[L] = r16[L] + r16[L + 8];
+#pragma unroll
+        for (int L = 0; L < 4; ++L) r4[L] = r8[L] + r8[L + 4];
+        const float r2a = r4[0] + r4[2], r2b = r4[1] + r4[3];
+        if (row0 + row < n_out) y[(size_t) col * n_out + row0 + row] = r2a + r2b;
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
+__global__ void __launch_bounds__(256, 2) native_q80_mma_v8_2048_kernel(const Q80Block* __restrict__ w,
+                                                                        const Q81Block* __restrict__ x,
+                                                                        float* __restrict__ y,
+                                                                        int n_out, int ncols) {
+    q80_mma_v8_2048_body(w, x, y, n_out, ncols, int(blockIdx.x));
+}
+
 // The 2048-wide head has exactly two K blocks per reference lane. Cache their
 // weight fragments in registers and reuse them across every eight-column tile.
 constexpr int Q80_WIDE_N_IN = 2048;
@@ -1973,6 +2185,255 @@ __global__ void __launch_bounds__(256) native_q80_mma_wide_kernel(const Q80Block
 #endif
 }
 
+// Opt-in (--exp native_q80_unmasked_mma=1): packed-Q8_0 (n_in=2048, ncols=9..64) single-pass
+// M-batched unmasked 1-MMA/block (m16n8k32) kernel, BM=128 (8 warps x 16 rows), 2 CTAs/SM:
+// - 16B cp.async.cg coalesced W staging (K_TILE=8 = 272 B/row = 17 x 16B) with step-0 before pdl_wait
+// - Bank-conflict-free SMEM X (K_TILE=4) with register prefetch of the second 4-block half
+// - 2-wide software-pipelined MMA/FMA inner loop, <=114 regs, 0 spills, 2-batch STG.128 epilogue
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+__device__ __forceinline__ void q80_cp_async_cg_16(void* smem_ptr, const void* glob_ptr) {
+    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(smem_addr), "l"(glob_ptr));
+}
+__device__ __forceinline__ void q80_cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+__device__ __forceinline__ void q80_cp_async_wait0() {
+    asm volatile("cp.async.wait_group 0;\n" ::: "memory");
+}
+__device__ __forceinline__ void q80_load_smem_block(
+    const uint8_t* row_ptr, int t, bool kb_odd, uint32_t& a0, uint32_t& a2, float& d) {
+    d = __half2float(*reinterpret_cast<const half*>(row_ptr));
+    if (kb_odd) {
+        const uint32_t* q = reinterpret_cast<const uint32_t*>(row_ptr + 2);
+        a0 = q[t];
+        a2 = q[4 + t];
+    } else {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(row_ptr);
+        const uint32_t u0 = p[t], u1 = p[t + 1];
+        const uint32_t u4 = p[4 + t], u5 = p[5 + t];
+        a0 = __funnelshift_r(u0, u1, 16);
+        a2 = __funnelshift_r(u4, u5, 16);
+    }
+}
+#endif
+
+template <int NT>
+__global__ void __launch_bounds__(256, 2) native_q80_mma_wide_unmasked_kernel(
+    const Q80Block* __restrict__ w, const Q81Block* __restrict__ x,
+    float* __restrict__ y, int n_out, int ncols) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int X_ITEMS = (4 * NT * 32 + 255) / 256;
+    constexpr int X_TOTAL = 4 * NT * 32;
+    union Smem {
+        struct {
+            alignas(16) uint8_t w[128][272];  // 34,816 B (128 rows x 8 blocks x 34 B)
+            uint2 xqs[4][NT][32];             // <= 8,192 B
+            float2 xd[4][NT][4];              // <= 1,024 B
+        } comp;
+        alignas(16) float out[32][128];       // 16,384 B (32 cols x 128 rows)
+    };
+    __shared__ Smem smem;
+    const int tid = threadIdx.x, wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int blk_row0 = int(blockIdx.x) * 128;
+
+    float acc[NT][4];
+#pragma unroll
+    for (int ct = 0; ct < NT; ++ct)
+        acc[ct][0] = acc[ct][1] = acc[ct][2] = acc[ct][3] = 0.0f;
+
+    const uint8_t* w_bytes = reinterpret_cast<const uint8_t*>(w);
+
+    // Pre-issue step 0 weight loads before pdl_wait so HBM latency overlaps with preceding kernel.
+#pragma unroll 1
+    for (int idx = tid; idx < 128 * 17; idx += 256) {
+        const int r = idx / 17, c16 = idx - r * 17;
+        const int gr = min(blk_row0 + r, n_out - 1);
+        q80_cp_async_cg_16(&smem.comp.w[r][c16 * 16], w_bytes + (size_t)gr * 2176 + c16 * 16);
+    }
+    q80_cp_async_commit();
+    pdl_launch_dependents();
+    pdl_wait();
+
+    for (int step = 0; step < 8; ++step) {
+        if (step > 0) {
+            const size_t k_off = (size_t)step * 272;
+#pragma unroll 1
+            for (int idx = tid; idx < 128 * 17; idx += 256) {
+                const int r = idx / 17, c16 = idx - r * 17;
+                const int gr = min(blk_row0 + r, n_out - 1);
+                q80_cp_async_cg_16(&smem.comp.w[r][c16 * 16], w_bytes + (size_t)gr * 2176 + k_off + c16 * 16);
+            }
+            q80_cp_async_commit();
+        }
+
+        uint2 rx[X_ITEMS];
+        float rd[X_ITEMS];
+#pragma unroll
+        for (int it = 0; it < X_ITEMS; ++it) {
+            const int idx = tid + it * 256;
+            if (idx < X_TOTAL) {
+                const int ilane = idx & 31, ct_kb = idx >> 5, ct = ct_kb % NT, kb = ct_kb / NT;
+                const int ig = ilane >> 2, it_ = ilane & 3, col = ct * 8 + ig;
+                if (col < ncols) {
+                    const Q81Block& b0 = x[(size_t)col * Q80_WIDE_NB + (step * 8 + kb)];
+                    const uint32_t* q0 = reinterpret_cast<const uint32_t*>(b0.qs);
+                    smem.comp.xqs[kb][ct][ilane] = make_uint2(q0[it_], q0[4 + it_]);
+                    if (it_ == 0) reinterpret_cast<float*>(smem.comp.xd[kb][ct])[ig] = __low2float(b0.ds);
+
+                    const Q81Block& b1 = x[(size_t)col * Q80_WIDE_NB + (step * 8 + 4 + kb)];
+                    const uint32_t* q1 = reinterpret_cast<const uint32_t*>(b1.qs);
+                    rx[it] = make_uint2(q1[it_], q1[4 + it_]);
+                    if (it_ == 0) rd[it] = __low2float(b1.ds);
+                } else {
+                    smem.comp.xqs[kb][ct][ilane] = make_uint2(0u, 0u);
+                    if (it_ == 0) reinterpret_cast<float*>(smem.comp.xd[kb][ct])[ig] = 0.0f;
+                    rx[it] = make_uint2(0u, 0u);
+                    rd[it] = 0.0f;
+                }
+            }
+        }
+        q80_cp_async_wait0();
+        __syncthreads();
+
+        const uint8_t* swa = smem.comp.w[wp * 16 + g];
+        const uint8_t* swb = smem.comp.w[wp * 16 + g + 8];
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            uint32_t a0, a1, a2, a3;
+            float da, db;
+            q80_load_smem_block(swa + kb * 34, t, (kb & 1) != 0, a0, a2, da);
+            q80_load_smem_block(swb + kb * 34, t, (kb & 1) != 0, a1, a3, db);
+#pragma unroll
+            for (int ct0 = 0; ct0 < NT; ct0 += 2) {
+                int si0[4], si1[4];
+                const uint2 b0 = smem.comp.xqs[kb][ct0][lane];
+                const float2 dx0 = smem.comp.xd[kb][ct0][t];
+                qm_mma(si0, a0, a1, a2, a3, b0.x, b0.y);
+                float2 dx1;
+                if (ct0 + 1 < NT) {
+                    const uint2 b1 = smem.comp.xqs[kb][ct0 + 1][lane];
+                    dx1 = smem.comp.xd[kb][ct0 + 1][t];
+                    qm_mma(si1, a0, a1, a2, a3, b1.x, b1.y);
+                }
+                acc[ct0][0] += (da * dx0.x) * float(si0[0]);
+                acc[ct0][1] += (da * dx0.y) * float(si0[1]);
+                acc[ct0][2] += (db * dx0.x) * float(si0[2]);
+                acc[ct0][3] += (db * dx0.y) * float(si0[3]);
+                if (ct0 + 1 < NT) {
+                    acc[ct0 + 1][0] += (da * dx1.x) * float(si1[0]);
+                    acc[ct0 + 1][1] += (da * dx1.y) * float(si1[1]);
+                    acc[ct0 + 1][2] += (db * dx1.x) * float(si1[2]);
+                    acc[ct0 + 1][3] += (db * dx1.y) * float(si1[3]);
+                }
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int it = 0; it < X_ITEMS; ++it) {
+            const int idx = tid + it * 256;
+            if (idx < X_TOTAL) {
+                const int ilane = idx & 31, ct_kb = idx >> 5, ct = ct_kb % NT, kb = ct_kb / NT;
+                const int ig = ilane >> 2, it_ = ilane & 3;
+                smem.comp.xqs[kb][ct][ilane] = rx[it];
+                if (it_ == 0) reinterpret_cast<float*>(smem.comp.xd[kb][ct])[ig] = rd[it];
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kb = 0; kb < 4; ++kb) {
+            uint32_t a0, a1, a2, a3;
+            float da, db;
+            q80_load_smem_block(swa + (4 + kb) * 34, t, (kb & 1) != 0, a0, a2, da);
+            q80_load_smem_block(swb + (4 + kb) * 34, t, (kb & 1) != 0, a1, a3, db);
+#pragma unroll
+            for (int ct0 = 0; ct0 < NT; ct0 += 2) {
+                int si0[4], si1[4];
+                const uint2 b0 = smem.comp.xqs[kb][ct0][lane];
+                const float2 dx0 = smem.comp.xd[kb][ct0][t];
+                qm_mma(si0, a0, a1, a2, a3, b0.x, b0.y);
+                float2 dx1;
+                if (ct0 + 1 < NT) {
+                    const uint2 b1 = smem.comp.xqs[kb][ct0 + 1][lane];
+                    dx1 = smem.comp.xd[kb][ct0 + 1][t];
+                    qm_mma(si1, a0, a1, a2, a3, b1.x, b1.y);
+                }
+                acc[ct0][0] += (da * dx0.x) * float(si0[0]);
+                acc[ct0][1] += (da * dx0.y) * float(si0[1]);
+                acc[ct0][2] += (db * dx0.x) * float(si0[2]);
+                acc[ct0][3] += (db * dx0.y) * float(si0[3]);
+                if (ct0 + 1 < NT) {
+                    acc[ct0 + 1][0] += (da * dx1.x) * float(si1[0]);
+                    acc[ct0 + 1][1] += (da * dx1.y) * float(si1[1]);
+                    acc[ct0 + 1][2] += (db * dx1.x) * float(si1[2]);
+                    acc[ct0 + 1][3] += (db * dx1.y) * float(si1[3]);
+                }
+            }
+        }
+        if (step + 1 < 8) __syncthreads();
+    }
+
+    __syncthreads();
+    const bool aligned_vec4 = ((n_out & 3) == 0) && ((reinterpret_cast<uintptr_t>(y) & 15) == 0);
+#pragma unroll
+    for (int ct_blk = 0; ct_blk < NT; ct_blk += 4) {
+#pragma unroll
+        for (int dc = 0; dc < 4; ++dc) {
+            if (ct_blk + dc < NT) {
+                const int lc0 = dc * 8;
+                smem.out[lc0 + 2 * t + 0][wp * 16 + g]     = acc[ct_blk + dc][0];
+                smem.out[lc0 + 2 * t + 1][wp * 16 + g]     = acc[ct_blk + dc][1];
+                smem.out[lc0 + 2 * t + 0][wp * 16 + g + 8] = acc[ct_blk + dc][2];
+                smem.out[lc0 + 2 * t + 1][wp * 16 + g + 8] = acc[ct_blk + dc][3];
+            }
+        }
+        __syncthreads();
+        const int r4 = tid & 31;
+        const int c_grp = tid >> 5;
+        const int gr = blk_row0 + r4 * 4;
+        const int c_base = ct_blk * 8;
+        const int c_end = min(ncols, c_base + 32);
+        if (aligned_vec4 && gr + 3 < n_out) {
+            for (int c = c_base + c_grp; c < c_end; c += 8) {
+                *reinterpret_cast<float4*>(y + (size_t)c * n_out + gr) =
+                    *reinterpret_cast<const float4*>(&smem.out[c - c_base][r4 * 4]);
+            }
+        } else {
+            for (int c = c_base + c_grp; c < c_end; c += 8) {
+                for (int k = 0; k < 4; ++k) {
+                    if (gr + k < n_out) y[(size_t)c * n_out + gr + k] = smem.out[c - c_base][r4 * 4 + k];
+                }
+            }
+        }
+        if (ct_blk + 4 < NT) __syncthreads();
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
+static bool native_q80_unmasked_mma_on() {
+    return basalt::core::exp_flag("native_q80_unmasked_mma", 0.0) != 0.0;
+}
+
+static void launch_q80_mma_wide_unmasked(const Q80Block* w, const Q81Block* x, float* y,
+                                         int n_out, int ncols, cudaStream_t s) {
+    const dim3 grid(unsigned((n_out + 127) / 128));
+    const dim3 block(256);
+    const int nt = (ncols + 7) / 8;
+    switch (nt) {
+    case 2: launch_pdl(native_q80_mma_wide_unmasked_kernel<2>, grid, block, 0, s, w, x, y, n_out, ncols); break;
+    case 3: launch_pdl(native_q80_mma_wide_unmasked_kernel<3>, grid, block, 0, s, w, x, y, n_out, ncols); break;
+    case 4: launch_pdl(native_q80_mma_wide_unmasked_kernel<4>, grid, block, 0, s, w, x, y, n_out, ncols); break;
+    case 5: launch_pdl(native_q80_mma_wide_unmasked_kernel<5>, grid, block, 0, s, w, x, y, n_out, ncols); break;
+    case 6: launch_pdl(native_q80_mma_wide_unmasked_kernel<6>, grid, block, 0, s, w, x, y, n_out, ncols); break;
+    case 7: launch_pdl(native_q80_mma_wide_unmasked_kernel<7>, grid, block, 0, s, w, x, y, n_out, ncols); break;
+    default: launch_pdl(native_q80_mma_wide_unmasked_kernel<8>, grid, block, 0, s, w, x, y, n_out, ncols); break;
+    }
+}
+
 __global__ void __launch_bounds__(256) native_q80_mma_seg_kernel(const Q80Block* __restrict__ w, SegArgs a, int n_in,
                                                                  int ncols) {
     const SegPick p = seg_pick(a, int(blockIdx.x));
@@ -1983,6 +2444,12 @@ bool launch_q80_mma(const void* weights, const void* x_q8_1, float* y, int n_in,
     // a head-sized product (many blocks of 16 rows) from 4 columns, others from 7 (narrow dense products lose at 4-6
     // columns, where 16-row blocks at two a SM hide less latency)
     if (mmvq_mma_sms() == 0 || ncols < (n_out >= 65536 ? 4 : 7)) return false;
+    if (mmvq_is_sm121() && n_in == 2048 && n_out >= 65536 && ncols >= 4 && ncols <= 8 &&
+        (reinterpret_cast<std::uintptr_t>(weights) & 31u) == 0u) {
+        launch_pdl(native_q80_mma_v8_2048_kernel, dim3(unsigned((n_out + 15) / 16)), dim3(256), 0, s,
+                   static_cast<const Q80Block*>(weights), static_cast<const Q81Block*>(x_q8_1), y, n_out, ncols);
+        return true;
+    }
     launch_pdl(native_q80_mma_kernel, dim3(unsigned((n_out + 15) / 16)), dim3(256), 0, s,
                static_cast<const Q80Block*>(weights), static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out, ncols);
     return true;
@@ -2804,24 +3271,30 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
             validate_pointer(x_q8_1);
             validate_pointer(y);
             validate_stream(stream);
-            launch_pdl(native_q80_mma_wide_kernel, dim3(unsigned((n_out + 15) / 16)), dim3(256), 0,
-                       static_cast<cudaStream_t>(stream), static_cast<const Q80Block*>(weights),
-                       static_cast<const Q81Block*>(x_q8_1), y, n_out, ncols);
+            if (native_q80_unmasked_mma_on() && ((reinterpret_cast<uintptr_t>(weights) & 15) == 0)) {
+                launch_q80_mma_wide_unmasked(static_cast<const Q80Block*>(weights),
+                                             static_cast<const Q81Block*>(x_q8_1), y, n_out, ncols,
+                                             static_cast<cudaStream_t>(stream));
+            } else {
+                launch_pdl(native_q80_mma_wide_kernel, dim3(unsigned((n_out + 15) / 16)), dim3(256), 0,
+                           static_cast<cudaStream_t>(stream), static_cast<const Q80Block*>(weights),
+                           static_cast<const Q81Block*>(x_q8_1), y, n_out, ncols);
+            }
             launch_check();
             return;
         }
         const size_t xrow = native_q8_1_bytes(n_in, 1);
         int c0 = 0;
-        if (ggml_type == 14 && g_multi_exact && n_in % 256 == 0 && n_out > 0) {   // Q6_K: the whole tiles in one launch
-            const int tiles = ncols / MAX_NCOLS;
+        if (ggml_type == 14 && g_multi_exact && n_in % 256 == 0 && n_out > 0) {   // Q6_K: all tiles including tail in one launch
+            const int tiles = (ncols + MAX_NCOLS - 1) / MAX_NCOLS;
             const auto* w = static_cast<const Q6KBlock*>(weights);
             const auto* x = static_cast<const Q81Block*>(x_q8_1);
             const auto s = static_cast<cudaStream_t>(stream);
             constexpr int ROWS = 2;
             const dim3 grid(unsigned((n_out + ROWS - 1) / ROWS), unsigned(tiles)), threads(WARP, WARPS);
-            launch_pdl(native_mmvq_tiles_kernel<Q6KTraits, ROWS>, grid, threads, 0, s, w, x, y, n_in, n_out);
+            launch_pdl(native_mmvq_tiles_kernel<Q6KTraits, ROWS>, grid, threads, 0, s, w, x, y, n_in, n_out, ncols);
             launch_check();
-            c0 = tiles * MAX_NCOLS;
+            c0 = ncols;
         }
         for (; c0 < ncols; c0 += MAX_NCOLS)
             native_mmvq(ggml_type, weights, (const uint8_t*) x_q8_1 + (size_t) c0 * xrow, y + (size_t) c0 * n_out, n_in,

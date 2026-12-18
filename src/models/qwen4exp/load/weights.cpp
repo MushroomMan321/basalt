@@ -1,10 +1,14 @@
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "basalt/core/gpu_mem_info.hpp"
 #include "basalt/core/device_copy.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
+#include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
+
+#include <algorithm>
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -56,6 +60,15 @@ int weights(Context& context) {
             return 1;
         }
         df_bytes = basalt::core::Dflash2Drafter::plan_bytes(dc, g, std::max(o.batch, 1), srcs.dflash2.bytes);
+    }
+    if (planned && o.dfly_qsa() && o.spec >= 2) {
+        DflyQsaDims dd;
+        const int max_slots = std::max(o.batch, 1);
+        const int max_t = std::clamp(max_slots * std::max(o.spec, 8), 8, basalt::kernels::kVerifyMaxT);
+        df_bytes += dfly2_qsa_plan_bytes(dd, max_slots, max_t, dfly2_qsa_nvfp4_config_from_exp(),
+                dfly2_qsa_default_q80_screen(),
+                basalt::core::exp_flag("dfly2_nvfp4_lm_head", 0.0) > 0.0,
+                basalt::core::exp_flag("dfly2_q4_lm_head", 0.0) > 0.0);
     }
     if (planned) {
         // a layer split loads each stage's layers (the dense bytes partition) and the drafter's own copy of the head

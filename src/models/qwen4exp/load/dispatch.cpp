@@ -47,6 +47,8 @@ int dispatch(Context& context) {
     auto& mtp_kv = *context.mtp_kv;
     auto& df2_w = *context.df2_w;
     auto& df2_on = *context.df2_on;
+    auto& dfly_qsa_w = *context.dfly_qsa_w;
+    auto& dfly_qsa_on = *context.dfly_qsa_on;
     auto& n_vocab = *context.n_vocab;
     auto& grammar_vocab = *context.grammar_vocab;
     auto& native_head = *context.native_head;
@@ -191,6 +193,8 @@ int dispatch(Context& context) {
             .mtp_kv = mtp_kv,
             .df2_w = df2_w,
             .df2_on = df2_on,
+            .dfly_qsa_w = dfly_qsa_w,
+            .dfly_qsa_on = dfly_qsa_on,
             .n_vocab = n_vocab,
             .grammar_vocab = grammar_vocab,
             .native_head = native_head,

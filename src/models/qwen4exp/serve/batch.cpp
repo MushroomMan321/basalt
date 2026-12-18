@@ -96,6 +96,12 @@ bool QfnEngine::round_begin(int running, std::string& e) {
 // commit lands first; each row's pick goes to win_out.
 bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeRequest* reqs, int n, std::string& e) {
     constexpr int MR = basalt::kernels::kVerifyMaxT;
+    const bool dtiming = dfly_qsa_on && dfly_timing_.enabled() && !in_read_windows_;
+    if (dtiming && n >= 1 && n <= MR) {
+        int r_sum = 0;
+        for (int i = 0; i < n; ++i) r_sum += reqs[i].n_tokens;
+        dfly_timing_.begin_window(true, n == 1 ? ss[0]->b_ : -1, n, reqs[0].pos, r_sum, dfly_qsa_w.dims().conf_clip);
+    }
     solo_leave(e);
     if (!commit_settle(e)) return false;
     int slots[MR] = {}, lens[MR] = {};
@@ -161,14 +167,18 @@ bool QfnEngine::slot_windows(QfnSession* const* ss, const basalt::model::DecodeR
             df2_tap_armed_ = false;
         }
     }
+    if (dfly_qsa_on && !dfly_wait_done(e)) return false;
+    std::copy(tok, tok + R, win_tok_);
     drive.d.layers = 0;
     drive.d.experts = 0;
     drive.d.failed = false;
     const Clock::time_point w0 = Clock::now();
     if (!ver.run_slot_segs(slots, lens, n, tok, pos, win_pool_fn, win_pool_user, win_out, e) || drive.d.failed) {
         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
+        if (dtiming) dfly_timing_.finish_window();
         return false;
     }
+    if (dtiming) dfly_timing_.end_verify(ver.last_exec_info());
     win_rows = R;
     win_segs = n;
     measure_link();

@@ -177,6 +177,11 @@ public:
     uint64_t tap_mask = 0;
     std::function<void(int64_t layer, const uint16_t* mixed_bf, int64_t T, int64_t pos0, void* stream)> on_tap;
 
+    /// Opt-in DFly2-QSA prompt QSA top-2048 selection hook: called right after `qsa_block_topk` when
+    /// `(qsa_sel_mask >> l) & 1` with the chunk's `sel_ids [T, cap]`.
+    uint64_t qsa_sel_mask = 0;
+    std::function<void(int64_t layer, const int32_t* sel_ids, int64_t cap, int64_t T, int64_t pos0, void* stream)> on_qsa_sel;
+
     /// Called on the host before each layer of a chunk with the layers done so far, the layer count, the chunk's
     /// length and first position.  No device work is added; the MoE layers' routing readback keeps the host in step
     /// with the GPU.  Not called under a layer split.

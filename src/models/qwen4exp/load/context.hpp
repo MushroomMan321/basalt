@@ -4,6 +4,7 @@
 #include "basalt/model/loop/checkpoint.hpp"
 #include "basalt/model/stage_tuner.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_nvfp4.hpp"
+#include "basalt/models/qwen4exp/decode/dfly2_qsa.hpp"
 #include "basalt/models/qwen4exp/decode/lora.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
@@ -89,6 +90,8 @@ struct Context {
     const basalt::core::QsaState *const* mtp_kv = nullptr;
     basalt::models::qwen4exp::Qwen4Dflash2Weights* df2_w = nullptr;
     const bool* df2_on = nullptr;
+    basalt::models::qwen4exp::DflyQsaWeights* dfly_qsa_w = nullptr;
+    const bool* dfly_qsa_on = nullptr;
     const int64_t* n_vocab = nullptr;
     std::optional<basalt::program::grammar::PackVocab>* grammar_vocab = nullptr;
     basalt::core::NativeHead* native_head = nullptr;

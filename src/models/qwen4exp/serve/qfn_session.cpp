@@ -32,6 +32,7 @@ void QfnSession::reset() {
 // A window of more rows than the device-planned expert tail holds plans its experts on the host, which costs a round more
 // than its drafts return: drafts fill a round up to the device-planned rows, past them a slot takes one row.
 int QfnSession::round_rows(int slots) const {
+    if (e_.dfly_qsa_on) return batch_rows();
     if (e_.df2_on) {
         int br = batch_rows();
         if (slots >= 8 && e_.df2_c8_cap_ > 0) br = std::min(br, std::max(slots, e_.df2_c8_cap_));
@@ -42,7 +43,10 @@ int QfnSession::round_rows(int slots) const {
     return std::min(batch_rows(), std::max(slots, dm));
 }
 
-bool QfnSession::measured_rounds() const { return !e_.df2_on || e_.df2_measured_ > 0; }
+bool QfnSession::measured_rounds() const {
+    if (e_.dfly_qsa_on) return false;
+    return !e_.df2_on || e_.df2_measured_ > 0;
+}
 
 int QfnSession::batch_rows() const { return e_.solo() || e_.turns ? 0 : std::min(basalt::kernels::kVerifyMaxT, e_.ver.max_t()); }
 int QfnSession::max_window() const {
@@ -100,13 +104,21 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
     if (static_cast<QfnSession*>(sessions[0])->solo_now()) return e_.solo_kept(kept[0]);
     QfnEngine& rt = e_;
     if (n != rt.win_segs) return {Status::Error, "qwen4exp: the kept rows do not match the last window's segments"};
+    const bool dtiming = rt.dfly_qsa_on && rt.dfly_timing_.enabled() && !rt.in_read_windows_;
     int nk[basalt::kernels::kVerifyMaxT] = {};
+    int kept_sum = 0;
     for (int i = 0; i < n; ++i) {
         QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
         if (kept[i] < 1 || kept[i] > s.rows_) return {Status::Error, "qwen4exp: a kept row count out of range"};
         nk[i] = s.kept_ = kept[i];
+        kept_sum += kept[i];
         const int a = kept[i] - 1, Tw = s.rows_;
-        if (Tw > 1 && s.own_) s.cum_.observe(s.dp_, Tw - 1, a);
+        if (Tw > 1 && s.own_) {
+            s.cum_.observe(s.dp_, Tw - 1, a);
+            if (rt.dfly_qsa_on && (size_t) s.b_ < rt.dfly_qsa_slots.size()) {
+                rt.dfly_qsa_slots[(size_t) s.b_].observe_kept(kept[i], Tw - 1);
+            }
+        }
         if (Tw > 1) s.acc_ = 0.8 * s.acc_ + 0.2 * ((double) a / (double) (Tw - 1));
         rt.bt_slotwin += 1;
         rt.bt_tokens += kept[i];
@@ -117,6 +129,34 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
                 basalt::log::raw("LH %d %lld %016llx\n", s.b_, (long long) (s.pos0_ + e), (unsigned long long) rt.row_hash(s.r0_ + e));
     }
     std::string err;
+    if (rt.parity_logits_f_ != nullptr && !rt.in_read_windows_) {
+        for (int i = 0; i < n; ++i) {
+            const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
+            for (int k = 0; k < kept[i]; ++k) {
+                const int row = s.r0_ + k;
+                if (!rt.parity_logits_write(s.b_, s.pos0_ + k, rt.win_tok_[row], rt.win_out[row], row, err))
+                    return {Status::Error, err};
+            }
+        }
+    }
+    if (dtiming) rt.dfly_timing_.begin_kept(kept_sum);
+    if (rt.dfly_qsa_on) {
+        const int64_t t_tap0 = dtiming ? rt.dfly_timing_.now_ns() : 0;
+        if (dtiming) rt.dfly_timing_.record_event(DflyEventSlot::kTapCopyStart, rt.ver.stream());
+        for (int i = 0; i < n; ++i) {
+            const QfnSession& s = *static_cast<QfnSession*>(sessions[i]);
+            if (!rt.dfly_capture_row(s.b_, s.r0_ + kept[i] - 1, s.pos0_ + kept[i] - 1, err))
+                return {Status::Error, err};
+        }
+        if (dtiming) {
+            rt.dfly_timing_.record_event(DflyEventSlot::kTapCopyEnd, rt.ver.stream());
+            if (auto* w = rt.dfly_timing_.current())
+                w->host_tap_copy_launch_ms += static_cast<double>(rt.dfly_timing_.now_ns() - t_tap0) * 1e-6;
+        }
+        if (cudaEventRecord(rt.dfly_verify_ev_, rt.ver.stream()) != cudaSuccess) {
+            return {Status::Error, std::string("dfly2-qsa verify event: ") + cudaGetErrorString(cudaGetLastError())};
+        }
+    }
     if (rt.df_on) {   // the block drafter's context takes every window's kept rows, all slots in one pass
         int sb[basalt::kernels::kVerifyMaxT], r0[basalt::kernels::kVerifyMaxT], nn[basalt::kernels::kVerifyMaxT];
         int64_t p0[basalt::kernels::kVerifyMaxT];
@@ -127,11 +167,17 @@ Result QfnSession::decode_kept(basalt::model::ModelSession* const* sessions, con
         if (!rt.dflash2.commit_window(sb, r0, nn, p0, n, rt.ver.stream(), err)) return {Status::Error, err};
     }
     const Clock::time_point c0 = Clock::now();
+    const int64_t t_cm0 = dtiming ? rt.dfly_timing_.now_ns() : 0;
     if (rt.batch_spec) {
         if (!rt.ver.commit_slots_begin(nk, err)) return {Status::Error, err};
         rt.commit_open = true;
     } else if (!rt.ver.commit_slots(nk, err)) {
         return {Status::Error, err};
+    }
+    if (dtiming) {
+        if (auto* w = rt.dfly_timing_.current())
+            w->host_commit_launch_ms += static_cast<double>(rt.dfly_timing_.now_ns() - t_cm0) * 1e-6;
+        rt.dfly_timing_.end_kept(true, rt.batch_spec);
     }
     const bool skip_df2_commit = rt.df2_on && rt.df2_busy_slots_ > 0 && rt.slots_running_ >= rt.df2_busy_slots_ && rt.df2_busy_window_ <= 1;
     if (rt.df2_on && !skip_df2_commit) {
@@ -203,6 +249,120 @@ Result QfnSession::draft_batch(basalt::model::ModelSession* const* peers, const 
     }
     const Clock::time_point d0 = Clock::now();
     std::string err;
+    if (rt.dfly_qsa_on) {
+        const bool dtiming = rt.dfly_timing_.enabled() && !rt.in_read_windows_;
+        int want_sum = 0;
+        bool any_will_run = false;
+        bool any_tap_ok = false;
+        for (int i = 0; i < count; ++i) {
+            const int wi = (count == 1 && rt.df2_solo_drafts_ > 0 && rt.ver.all_resident())
+                               ? (rt.S - 1)
+                               : ((n != nullptr && n[i] > 0) ? std::min(n[i], rt.S - 1) : (rt.S - 1));
+            want_sum += wi;
+            const bool tok = rt.dfly_qsa_slots[(size_t) ss[i]->b_].valid_for(pos[i]);
+            any_tap_ok = any_tap_ok || tok;
+            any_will_run = any_will_run || (tok && wi > 0 && pos[i] > 0);
+        }
+        if (dtiming) rt.dfly_timing_.begin_draft(want_sum, count);
+        if (cudaStreamWaitEvent(rt.dfly_stream_, rt.dfly_verify_ev_, 0) != cudaSuccess) {
+            std::string ce;
+            (void) rt.commit_settle(ce);
+            if (dtiming) rt.dfly_timing_.finish_window();
+            return {Status::Error, std::string("dfly2-qsa wait verify: ") + cudaGetErrorString(cudaGetLastError())};
+        }
+        if (dtiming && any_will_run) rt.dfly_timing_.record_event(DflyEventSlot::kDraftStart, rt.dfly_stream_);
+        int made_sum = 0;
+        if (!dtiming && count > 1) {
+            std::vector<const DflyQsaSlotTap*> btaps((size_t) count);
+            std::vector<int32_t> banchors((size_t) count);
+            std::vector<int> bwants((size_t) count);
+            std::vector<const basalt::core::SessionState*> bss((size_t) count);
+            std::vector<int32_t> brope((size_t) count);
+            std::vector<int32_t*> bids((size_t) count);
+            std::vector<float*> bconf((size_t) count);
+            std::vector<int> bmade((size_t) count, 0);
+            for (int i = 0; i < count; ++i) {
+                QfnSession& s = *ss[i];
+                s.n_dr_ = 0;
+                s.since_draft_ = 0;
+                if (!rt.dfly_qsa_slots[(size_t) s.b_].valid_for(pos[i])) {
+                    ++rt.dfly_tap_misses_;
+                    basalt::log::warn("basalt serve", "dfly2-qsa: slot %d missing committed tap for pos %lld (miss #%lld)",
+                                      s.b_, (long long) pos[i], (long long) rt.dfly_tap_misses_);
+                }
+                btaps[(size_t) i] = &rt.dfly_qsa_slots[(size_t) s.b_];
+                banchors[(size_t) i] = anchors != nullptr ? anchors[i] : rt.win_out[s.r0_ + s.kept_ - 1];
+                bwants[(size_t) i] = (n != nullptr && n[i] > 0) ? std::min(n[i], rt.S - 1) : (rt.S - 1);
+                bss[(size_t) i] = &rt.slot_state(s.b_);
+                brope[(size_t) i] = rt.vis_rope_offset(s.b_);
+                bids[(size_t) i] = s.dr_;
+                bconf[(size_t) i] = s.dp_;
+            }
+            if (!rt.dfly_qsa_runner.draft_batch(btaps.data(), banchors.data(), pos, bwants.data(),
+                                                bss.data(), brope.data(), count, rt.dfly_stream_,
+                                                bids.data(), bconf.data(), bmade.data(), err)) {
+                std::string ce;
+                (void) rt.commit_settle(ce);
+                return {Status::Error, err};
+            }
+            for (int i = 0; i < count; ++i) {
+                ss[i]->n_dr_ = bmade[(size_t) i];
+                made_sum += bmade[(size_t) i];
+            }
+        } else {
+            for (int i = 0; i < count; ++i) {
+                QfnSession& s = *ss[i];
+                const int want = (count == 1 && rt.df2_solo_drafts_ > 0 && rt.ver.all_resident())
+                                     ? (rt.S - 1)
+                                     : ((n != nullptr && n[i] > 0) ? std::min(n[i], rt.S - 1) : (rt.S - 1));
+                const int32_t anchor = anchors != nullptr ? anchors[i] : rt.win_out[s.r0_ + s.kept_ - 1];
+                s.n_dr_ = 0;
+                s.since_draft_ = 0;
+                if (dtiming && i > 0) {
+                    if (auto* w = rt.dfly_timing_.current()) w->multi_slot_draft_substage_slot0_only = true;
+                }
+                if (!rt.dfly_qsa_slots[(size_t) s.b_].valid_for(pos[i])) {
+                    ++rt.dfly_tap_misses_;
+                    basalt::log::warn("basalt serve", "dfly2-qsa: slot %d missing committed tap for pos %lld (miss #%lld)",
+                                      s.b_, (long long) pos[i], (long long) rt.dfly_tap_misses_);
+                }
+                if (!rt.dfly_qsa_runner.draft(rt.dfly_qsa_slots[(size_t) s.b_], anchor, pos[i], want,
+                                              rt.slot_state(s.b_), rt.vis_rope_offset(s.b_), rt.dfly_stream_,
+                                              s.dr_, s.dp_, s.n_dr_, err)) {
+                    std::string ce;
+                    (void) rt.commit_settle(ce);
+                    if (dtiming) rt.dfly_timing_.finish_window();
+                    return {Status::Error, err};
+                }
+                made_sum += s.n_dr_;
+            }
+        }
+        if (dtiming && any_will_run) rt.dfly_timing_.record_event(DflyEventSlot::kDraftEnd, rt.dfly_stream_);
+        if (cudaEventRecord(rt.dfly_done_ev_, rt.dfly_stream_) != cudaSuccess) {
+            std::string ce;
+            (void) rt.commit_settle(ce);
+            if (dtiming) rt.dfly_timing_.finish_window();
+            return {Status::Error, std::string("dfly2-qsa done event: ") + cudaGetErrorString(cudaGetLastError())};
+        }
+        rt.dfly_done_armed_ = true;
+        rt.bt_draft += std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
+        const int64_t t_cs0 = dtiming ? rt.dfly_timing_.now_ns() : 0;
+        if (!rt.commit_settle(err)) {
+            if (dtiming) rt.dfly_timing_.finish_window();
+            return {Status::Error, err};
+        }
+        if (dtiming) {
+            if (auto* w = rt.dfly_timing_.current())
+                w->host_draft_commit_settle_ms += static_cast<double>(rt.dfly_timing_.now_ns() - t_cs0) * 1e-6;
+            rt.dfly_timing_.end_draft(made_sum, any_tap_ok, any_will_run,
+                                      any_will_run ? "eager_ungraphed" : "skipped",
+                                      any_will_run ? (count > 1 ? "dfly2_qsa_runner_eager_multi_slot_batch"
+                                                                : "dfly2_qsa_runner_eager_serial_head_sync")
+                                                   : "tap_invalid_or_pos0");
+            rt.dfly_timing_.finish_window();
+        }
+        return {};
+    }
     if (rt.df2_on) {
         Qwen4Dflash2Hook* hooks[MR] = {};
         int want[MR] = {};
@@ -297,6 +457,7 @@ Result QfnSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const
 
 // the drafts the draft-length rule keeps, as the chain applied it, within the drafter's windows
 int QfnSession::own_window(const float* chance, int n) const {
+    if (e_.dfly_qsa_on) return std::min(e_.S, n + 1);
     if (e_.df2_on) {
         if (e_.df2_fixed_win_ > 0) {
             const int cap = e_.df2_fixed_win_ == 1 ? e_.S : std::min(e_.S, e_.df2_fixed_win_);
@@ -345,6 +506,7 @@ Result QfnSession::resample_row(int row, const float* bias, int32_t& token) {
         std::string err;
         const std::vector<float> b(bias, bias + e_.n_vocab);
         if (!e_.ver.resample_row(row, e_.solo_pos_, b, token, err)) return {Status::Error, err};
+        if (row >= 0 && row < basalt::kernels::kVerifySegMaxT) e_.solo_out[row] = token;
         return {};
     }
     if (row < 0 || row >= rows_) return {Status::Error, "qwen4exp: a draw outside the slot's window"};
@@ -444,6 +606,11 @@ void QfnSession::end_prompt() {
             seed_usage_from_prompt(e_.drive.d.usage, hist, hist_tokens, e_.host_res, e_.g.n_expert, e_.peer,
                                    e_.drive.d.usage_weight);
     }
+    e_.dfly_timing_on_prompt_end();
+}
+
+void QfnSession::on_turn_complete(uint64_t req_id) {
+    e_.dfly_timing_on_turn_end(req_id, req_id > 0 ? "turn_done" : "batch_idle");
 }
 
 Result QfnSession::round_begin(int running) {

@@ -1,4 +1,5 @@
 // src/program/serve/request_prefill.cpp - request read_prompt operations.
+#include "parity_prefill.hpp"
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
@@ -37,6 +38,10 @@ Flow Request::read_prompt() {
     req_sp.smooth_curve = req_smooth_curve;
     req_sp.counter = 0;
     if (const Flow flow = set_sampling(); flow != Flow::proceed) return flow;
+    if (parity_prefill_proof_enabled(runtime_.o.parity_logits, runtime_.o.parity_prefill_proof) &&
+        !resumed_partial && n > 0 && ids32.size() == (size_t) n) {
+        emit_parity_prefill_proof(slot_b >= 0 ? slot_b : 0, ids32.data(), n);
+    }
     cancelled = false;
     // The prompt is read in two parts when it has a turn boundary past `resume`: up to the last <|im_start|>
     // (the conversation so far), a checkpoint there, then the new turn's header.  The next request of the same

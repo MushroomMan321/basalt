@@ -24,6 +24,7 @@ namespace basalt::vision { class CudaEncoder; }
 namespace basalt::models::qwen4exp {
 struct Options;
 class Qwen4Dflash2Weights;
+class DflyQsaWeights;
 namespace serve {
 
 // All engine objects belong to startup and outlive run(). Callbacks borrow the same objects.
@@ -70,6 +71,8 @@ struct Context {
     const basalt::core::QsaState* const& mtp_kv;
     basalt::models::qwen4exp::Qwen4Dflash2Weights& df2_w;
     const bool& df2_on;
+    basalt::models::qwen4exp::DflyQsaWeights& dfly_qsa_w;
+    const bool& dfly_qsa_on;
     const int64_t& n_vocab;
     std::optional<basalt::program::grammar::PackVocab>& grammar_vocab;
     basalt::core::NativeHead& native_head;

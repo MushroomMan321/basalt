@@ -70,6 +70,7 @@ bool QfnEngine::clear_slot(int b, std::string& e) {
         df2_tap_unsynced_ = false;
         if ((size_t) b < df2_hooks.size()) df2_hooks[(size_t) b].reset();
     }
+    if (dfly_qsa_on) dfly_invalidate_slot(b);
     return true;
 }
 
@@ -108,6 +109,7 @@ Result QfnEngine::slot_kv_back(int b, int64_t positions) {
 
 void QfnEngine::slot_kv_trim(int b, int64_t positions) {
     std::string e;
+    if (dfly_qsa_on) dfly_invalidate_slot(b);
     if (positions <= 0 && !mrope_host.empty()) vis_set(b, {}, false, e);
     if (kv_floor <= 0) return;
     e.clear();
@@ -141,7 +143,8 @@ uint64_t QfnEngine::slot_room_wanted(int b, int64_t positions) {
 int64_t QfnEngine::room_above_reserve() const {
     size_t free_b = 0, total_b = 0;
     basalt::core::gpu_mem_info(&free_b, &total_b);
-    return std::max<int64_t>(0, (int64_t) free_b - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom());
+    const int64_t reclaimable = reading_.empty() ? (int64_t) own_cached_bytes() : 0;
+    return std::max<int64_t>(0, (int64_t) free_b + reclaimable - ((int64_t) o.vram_reserve_mib << 20) - pool_headroom());
 }
 
 int64_t QfnEngine::slot_kv_bytes(int b) {
@@ -235,6 +238,7 @@ bool QfnEngine::slot_running_restored(int b, int64_t pos, const uint8_t* head, s
         return false;
     }
     if (df2_on && (size_t) b < df2_hooks.size()) (void) df2_hooks[(size_t) b].running_restored(pos, head + kHeadBytes);
+    if (dfly_qsa_on) dfly_invalidate_slot(b);
     return true;
 }
 
@@ -291,6 +295,7 @@ bool QfnEngine::slot_restore_cells(int b, const std::vector<basalt::core::Conver
         e = std::string("restoring cells: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (dfly_qsa_on) dfly_invalidate_slot(b);
     return true;
 }
 
@@ -324,7 +329,7 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
     }
     const bool own_table = vis_rope_offset(b) != 0;
     if (mtp_on) mtp.set_rope_offset(mtp.main_store(), vis_rope_offset(b));   // the read's draft rows: the main sequence
-    read_no_split_ = own_table || sp.embd_rows != nullptr;
+    read_no_split_ = own_table || sp.embd_rows != nullptr || dfly_qsa_on;
     make_view(view, b);
     sp.set_session(view);   // (it waits for the last read's warm-up of the PLE rows: the tokens below may go)
     // a layer split's later stages read into the slot's own state on their cards too, not their solo session
@@ -367,6 +372,17 @@ int64_t QfnEngine::slot_read(int b, const basalt::model::PrefillRequest& r, std:
         df2_tap_unsynced_ = false;
         if (r.pos == 0 && (size_t) b < df2_hooks.size()) df2_hooks[(size_t) b].reset();
     }
+    if (dfly_qsa_on) {
+        if (dfly_stream_ != nullptr) {
+            const basalt::core::OnDevice on0(0);
+            if (cudaStreamSynchronize(dfly_stream_) != cudaSuccess) {
+                e = std::string("dfly2-qsa stream sync before prompt: ") + cudaGetErrorString(cudaGetLastError());
+                return 1;
+            }
+        }
+        dfly_done_armed_ = false;
+        if (r.pos == 0) dfly_invalidate_slot(b);
+    }
     const bool window = self != nullptr && r.n_tokens <= o.short_read && read_windows_ok(r.pos, r.pos + r.n_tokens);
     const auto read_window = [&] {
         // the windows read with the whole expert cache: an earlier part's loan (it stays out between the batched parts)
@@ -402,6 +418,11 @@ bool QfnEngine::read_windows_ok(int64_t a, int64_t b) const {
 // of the cache and no stall of a window's worth of other slots): every token is committed and the picks are discarded, then the
 // draft layer takes the windows' residuals
 bool QfnEngine::read_windows(QfnSession& self, const int64_t* ids, int64_t a, int64_t b, const basalt::model::PrefillRequest& r, std::string& e) {
+    struct ReadWinGuard {
+        bool& f;
+        ~ReadWinGuard() { f = false; }
+    } rw_guard{in_read_windows_};
+    in_read_windows_ = true;
     basalt::model::ModelSession* ms = &self;
     std::vector<int32_t> win((size_t) S), nxt((size_t) S);
     for (int64_t q = a; q < b;) {

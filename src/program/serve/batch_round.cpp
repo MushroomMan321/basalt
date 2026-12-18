@@ -398,6 +398,9 @@ void Runtime::end_slot(int b, const char* fin) {
     sl.idle_busy = busy_now();
     sl.guard.reset();
     if (sl.sfx) sl.sfx->reset();
+    bool any_active = false;
+    for (const BSlot& s : bs) any_active = any_active || s.active;
+    if (!any_active) slot_session(b).on_turn_complete(0);
 }
 
 namespace {

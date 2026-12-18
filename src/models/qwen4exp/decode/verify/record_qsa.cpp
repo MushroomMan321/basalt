@@ -266,6 +266,17 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     if (v_.batch_rec_) {   // each row selects and attends over its own slot's K/V, from the layer's table
         qsa_block_scores_seg(seg_tab, v_.qidx_, v_.step_, n, v_.max_blocks_, s, v_.scores_, cs, true);
         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s, v_.sel_, cs);
+        if (v_.dfly_sel_tap_ != nullptr) {
+            const int dslot = v_.dfly_qsa_tap_slot(l);
+            if (dslot >= 0) {
+                int32_t* dst = v_.dfly_sel_tap_ + (size_t) dslot * (size_t) v_.max_t_ * (size_t) v_.cap_;
+                if (cudaMemcpyAsync(dst, v_.sel_, (size_t) n * (size_t) v_.cap_ * sizeof(int32_t),
+                                    cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                    err = "verify: dfly2-qsa sel tap copy failed";
+                    return false;
+                }
+            }
+        }
         stamp(l, 11);
         // KV streaming: each streamed slot's selections resident in its own pool (device-side, in the graph)
         if (v_.batch_stream_) kv_stream_resolve_seg(seg_tab, v_.sel_, v_.step_, v_.cap_, s, cs);
@@ -284,6 +295,17 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         PdlScope pt(pdl);   // after the scores kernel
         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
                        v_.sel_, cs);
+        if (v_.dfly_sel_tap_ != nullptr) {
+            const int dslot = v_.dfly_qsa_tap_slot(l);
+            if (dslot >= 0) {
+                int32_t* dst = v_.dfly_sel_tap_ + (size_t) dslot * (size_t) v_.max_t_ * (size_t) v_.cap_;
+                if (cudaMemcpyAsync(dst, v_.sel_, (size_t) n * (size_t) v_.cap_ * sizeof(int32_t),
+                                    cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                    err = "verify: dfly2-qsa sel tap copy failed";
+                    return false;
+                }
+            }
+        }
     }
     stamp(l, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)

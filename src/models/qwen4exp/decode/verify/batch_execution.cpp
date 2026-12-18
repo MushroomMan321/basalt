@@ -57,13 +57,42 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
             return false;
         }
     refresh_ar();
+    const bool dtiming = (dfly_timing_ != nullptr && dfly_timing_->enabled() && next_ == nullptr);
+    const bool prev_exec_missing = (exec_bm_[bkey(R)] == nullptr);
+    const bool prev_commit_missing = (commit_bm_[R] == nullptr);
+    bool evicted_graph = false;
+    const int64_t t_cap0 = dtiming ? dfly_timing_->now_ns() : 0;
     // a row count's graphs are captured by its first window, with room made for them first (they are never warmed)
     if (graph_room && (exec_bm_[bkey(R)] == nullptr || commit_bm_[R] == nullptr) && !graph_room(kBatchGraphBytes, err)) {
         // the cache cannot give more: a row count that has not run lately gives up its graphs instead
         if (!evict_batch_graph(R)) return false;
+        evicted_graph = true;
         err.clear();
     }
     if (!capture_batch(R, err) || !capture_commit_batch(R, err)) return false;
+    const int64_t t_cap1 = dtiming ? dfly_timing_->now_ns() : 0;
+    if (dtiming) {
+        using Mode = basalt::models::qwen4exp::VerifyExecInfo::Mode;
+        last_exec_ = basalt::models::qwen4exp::VerifyExecInfo{};
+        last_exec_.rows = R;
+        last_exec_.segs = S;
+        last_exec_.ar_zero_doorbell = ar_on();
+        last_exec_.doorbell_fallback = !ar_on();
+        last_exec_.pdl_used = basalt::kernels::pdl_requested() && !pdl_off_;
+        last_exec_.pdl_fallback = pdl_off_;
+        last_exec_.commit_captured = prev_commit_missing;
+        last_exec_.capture_ms = static_cast<double>(t_cap1 - t_cap0) * 1e-6;
+        if (prev_exec_missing) {
+            last_exec_.mode = Mode::BatchGraphCaptureThenReplay;
+            last_exec_.reason = evicted_graph ? "batch_cold_capture_after_evict"
+                                              : (pdl_off_ ? "batch_cold_capture_pdl_fallback" : "batch_cold_capture_first_use");
+        } else {
+            last_exec_.mode = Mode::BatchGraphReplay;
+            if (ar_on()) last_exec_.reason = "batch_graph_replay_zero_doorbell_ar";
+            else if (all_resident_ && ar_off_) last_exec_.reason = "batch_graph_replay_doorbell_ar_off_evicted";
+            else last_exec_.reason = "batch_graph_replay_doorbell_non_resident";
+        }
+    }
     bm_used_[R] = ++bm_tick_;
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
@@ -121,6 +150,7 @@ bool Verifier::stage_batch(const int* slots, const int* lens, int S, const int32
     last_nseg_ = S;
     last_batch_ = true;
     ms_host += ms_since(t0);
+    if (dtiming) last_exec_.prep_ms = static_cast<double>(dfly_timing_->now_ns() - t_cap1) * 1e-6;
     return true;
 }
 
@@ -158,7 +188,10 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     gs_split_ = false;
     if (!stage_batch(rows, lens, S, tokens, pos, err)) return false;
     const int R = last_t_;   // the window's rows
+    const bool dtiming = (dfly_timing_ != nullptr && dfly_timing_->enabled() && next_ == nullptr);
+    const int64_t t_pre_launch = dtiming ? dfly_timing_->now_ns() : 0;
     const bool dm = dm_ != nullptr && batch_dm_ && R <= dm_rows_;
+    if (dtiming) last_exec_.dm_on = dm;
     if (dm && !dm_begin(err, nullptr)) return false;
     if (dm && !dm_stage_places(err)) {
         release_gpu_waits(5000);
@@ -168,7 +201,16 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     order_after_commit();
     set_head_keep(0);   // the slots sample with their own parameters: every row exact
     if (ar_on() && h_plan_err_ != nullptr) *(volatile uint32_t*) h_plan_err_ = 0;
+    const int64_t t_launch0 = dtiming ? dfly_timing_->now_ns() : 0;
+    if (dtiming) {
+        last_exec_.prep_ms += static_cast<double>(t_launch0 - t_pre_launch) * 1e-6;
+        dfly_timing_->record_event(basalt::models::qwen4exp::DflyEventSlot::kVerifyGraphStart, cs_);
+    }
     const cudaError_t le = cudaGraphLaunch(exec_bm_[bkey(R)], cs_);
+    if (dtiming) {
+        dfly_timing_->record_event(basalt::models::qwen4exp::DflyEventSlot::kVerifyGraphEnd, cs_);
+        last_exec_.launch_ms = static_cast<double>(dfly_timing_->now_ns() - t_launch0) * 1e-6;
+    }
     if (le != cudaSuccess) {
         if (dm) { release_gpu_waits(5000); (void) peer_released(); }
         err = std::string("verify: batch launch: ") + cudaGetErrorString(le);
@@ -179,6 +221,7 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
     volatile uint32_t* const flag = h_flag_;
     const int64_t steps = ar_on() ? 0 : (int64_t) step_layer_.size();   // the zero-doorbell graph rings no layer
     if (ar_on()) ar_handoff();
+    const int64_t t_srv0 = dtiming ? dfly_timing_->now_ns() : 0;
     for (int64_t k = 0; k < steps; ++k) {
         const int64_t l = step_layer_[(size_t) k];
         const uint32_t want = (uint32_t) (k + 1);
@@ -235,8 +278,11 @@ bool Verifier::run_slot_segs(const int* rows, const int* lens, int S, const int3
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
     }
+    if (dtiming && steps > 0) last_exec_.serve_ms = static_cast<double>(dfly_timing_->now_ns() - t_srv0) * 1e-6;
     progress_at("verify batch: waiting for the GPU to finish the window", R);
+    const int64_t t_sync0 = dtiming ? dfly_timing_->now_ns() : 0;
     const cudaError_t se = cudaStreamSynchronize(cs_);
+    if (dtiming) last_exec_.sync_ms = static_cast<double>(dfly_timing_->now_ns() - t_sync0) * 1e-6;
     const bool dm_ok = !dm || dm_end(err);
     if (!window_intact(err) || !dm_ok) return false;
     if (se != cudaSuccess) { err = std::string("verify batch: ") + cudaGetErrorString(se); return false; }
@@ -275,7 +321,10 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     order_after_commit();
+    const bool dtiming = (dfly_timing_ != nullptr && dfly_timing_->enabled() && next_ == nullptr);
+    if (dtiming) dfly_timing_->record_event(basalt::models::qwen4exp::DflyEventSlot::kCommitStart, cs_);
     const cudaError_t le = cudaGraphLaunch(commit_bm_[last_t_], cs_);
+    if (dtiming) dfly_timing_->record_event(basalt::models::qwen4exp::DflyEventSlot::kCommitEnd, cs_);
     if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
     // (the PLE history the commit leaves is known from the tokens: it advances now, the graph runs beside the caller)
     if (ple_stage())
@@ -293,13 +342,20 @@ bool Verifier::commit_slots_begin(const int* n_keep, std::string& err) {
 
 bool Verifier::commit_slots_end(std::string& err) {
     const OnDevice on_device(device_);
+    const bool dtiming = (dfly_timing_ != nullptr && dfly_timing_->enabled() && next_ == nullptr);
+    const int64_t t0 = dtiming ? dfly_timing_->now_ns() : 0;
     const cudaError_t se = cudaStreamSynchronize(cs_);
+    if (dtiming) {
+        if (auto* w = dfly_timing_->current()) w->host_commit_sync_ms += static_cast<double>(dfly_timing_->now_ns() - t0) * 1e-6;
+    }
     if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
     ms_commit += ms_since(commit_t0_);
     return next_ == nullptr || next_->commit_slots(commit_next_keep_.empty() ? nullptr : commit_next_keep_.data(), err);
 }
 
 bool Verifier::sample_rows(int S, std::string& err) {
+    const bool dtiming = (dfly_timing_ != nullptr && dfly_timing_->enabled() && next_ == nullptr);
+    const int64_t t_ps0 = dtiming ? dfly_timing_->now_ns() : 0;
     bool any = false, wide = false;
     for (int t = 0; t < S; ++t) {
         const basalt::kernels::SamplerParams& sp = slot_sp_[(size_t) last_rows_[t]];
@@ -318,7 +374,12 @@ bool Verifier::sample_rows(int S, std::string& err) {
                                        m_out_ + t, cs_);
         any = true;
     }
+    if (dtiming && any) {
+        last_exec_.post_sample_eager = true;
+        dfly_timing_->record_event(basalt::models::qwen4exp::DflyEventSlot::kVerifyPostSampleEnd, cs_);
+    }
     if (any && cudaStreamSynchronize(cs_) != cudaSuccess) { err = "verify batch: the row sampling failed"; return false; }
+    if (dtiming && any) last_exec_.post_sample_ms += static_cast<double>(dfly_timing_->now_ns() - t_ps0) * 1e-6;
     return true;
 }
 

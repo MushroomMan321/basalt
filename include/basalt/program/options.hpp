@@ -182,6 +182,12 @@ struct CommonOptions {
     /// the checkpoint goes in front of that turn instead, so it holds the conversation and not the effort text.
     /// -1 = off (the checkpoint at the last <|im_start|>).
     int64_t tail_role_token = -1;
+    /// --parity-logits <file>: opt-in exact full-vocab float32 target logits stream (BPLT v1) and
+    /// per-request prefill token-ID SHA-256 INFO proof (empty = off, zero default overhead).
+    std::string parity_logits;
+    /// --parity-prefill-proof: opt-in per-request prefill token-ID SHA-256 INFO proof without
+    /// writing BPLT target logits (default off, zero default overhead).
+    bool parity_prefill_proof = false;
     /// A flag on in this start that changes the model's output: the flag as typed and the warning line that says how.
     struct LossyFlag {
         std::string flag, effect;

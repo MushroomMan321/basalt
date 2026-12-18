@@ -100,7 +100,7 @@ struct alignas(16) ScoreShared {
 
 // Tile `tile` (32 rows) by a block of 128 threads: four warps split the row length, lane = row.  Writes the tile's best
 // kPer approximate scores and the tile's softmax partial (max, sum of exp(score - max)).
-template <int N_IN, bool MAPPED>
+template <int N_IN, bool MAPPED, bool CACHE_L2 = false>
 __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, const uint4* __restrict__ wq,
                                            const uint32_t* __restrict__ sc, const X81* __restrict__ x, int n_rows,
                                            const int32_t* __restrict__ map, float2* __restrict__ cand,
@@ -116,8 +116,13 @@ __device__ __forceinline__ void score_tile(ScoreShared<N_IN>& sh, int tile, cons
     uint32_t s[NW];
 #pragma unroll
     for (int j = 0; j < NW; ++j) {   // constant data: read before the wait
-        w[j] = __ldcs(wq + base + (size_t) j * 32);
-        s[j] = __ldcs(sc + base + (size_t) j * 32);
+        if constexpr (CACHE_L2) {
+            w[j] = __ldg(wq + base + (size_t) j * 32);
+            s[j] = __ldg(sc + base + (size_t) j * 32);
+        } else {
+            w[j] = __ldcs(wq + base + (size_t) j * 32);
+            s[j] = __ldcs(sc + base + (size_t) j * 32);
+        }
     }
     const int row = tile * 32 + lane;
     const int32_t id = (MAPPED && warp == 0 && row < n_rows) ? __ldg(map + row) : 0;

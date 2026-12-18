@@ -135,6 +135,17 @@ int cache_size(Context& context) {
         // a server allocates its verify windows after the cache is sized: they come out of the reserve too, so the
         // free VRAM after loading is the reserve itself
         int64_t late_b = o.serve ? (kWindowMib << 20) : 0;
+        if (o.serve && context.dfly_qsa_on && *context.dfly_qsa_on && context.dfly_qsa_w) {
+            const int n_slots = std::max(o.batch, 1);
+            const int max_t = std::clamp(n_slots * std::max(o.spec, 8), 8, basalt::kernels::kVerifyMaxT);
+            const uint64_t total_dfly =
+                dfly2_qsa_plan_bytes(context.dfly_qsa_w->dims(), n_slots, max_t, context.dfly_qsa_w->nvfp4_cfg(),
+                dfly2_qsa_default_q80_screen(),
+                basalt::core::exp_flag("dfly2_nvfp4_lm_head", 0.0) > 0.0,
+                basalt::core::exp_flag("dfly2_q4_lm_head", 0.0) > 0.0);
+            const uint64_t loaded_dfly = context.dfly_qsa_w->bytes();
+            if (total_dfly > loaded_dfly) late_b += (int64_t) (total_dfly - loaded_dfly);
+        }
         if (o.serve && basalt::core::loop_runs(context.loop, 0, g.n_layers))
             late_b += loop_late_bytes(o, g, context.loop->config(), context.loop->max_rank(), !multi_gpu);
         // the pool's batch windows hold more rows than a solo window: their device buffers (per-layer rows of the recurrent

@@ -186,7 +186,7 @@ std::optional<int> validate_kv_streaming(const Options& o) {
 }
 
 bool normalize_speculation_options(Options& o) {
-    if (o.df2_nvfp4() && !o.spec_given) o.spec = 8;
+    if ((o.df2_nvfp4() || o.dfly_qsa()) && !o.spec_given) o.spec = 8;
     // --serve with --spec 0 or 1: no speculation.  The drafter is not loaded, prompt lookup is off, and every step
     // is a one-token window through the verify path.
     const bool no_spec = o.serve && o.spec < 2;
@@ -196,11 +196,13 @@ bool normalize_speculation_options(Options& o) {
         o.mtp.clear();
         o.dflash2.clear();
         o.dflash2_dir.clear();
-        if (o.drafter == "dflash2-nvfp4") o.drafter.clear();
+        o.dfly2_qsa_path.clear();
+        if (o.drafter == "dflash2-nvfp4" || o.drafter == "dfly2-qsa") o.drafter.clear();
     }
-    // the NVFP4 DFlash 2 engine (--dflash2 <dir>, --drafter dflash2-nvfp4) runs in place of the MTP and of the pack's
-    // BF16 block drafter, at most one block (8 rows) a window
-    if (o.df2_nvfp4() && o.spec >= 2) {
+    // the NVFP4 DFlash 2 engine (--dflash2 <dir>, --drafter dflash2-nvfp4) and opt-in BF16 DFly2-QSA engine
+    // (--dfly2-qsa <path>) run in place of the MTP and of the pack's BF16 block drafter, at most one block (8 rows)
+    // a window
+    if ((o.df2_nvfp4() || o.dfly_qsa()) && o.spec >= 2) {
         o.mtp.clear();
         o.dflash2.clear();
         if (o.spec > 8) o.spec = 8;
@@ -208,7 +210,7 @@ bool normalize_speculation_options(Options& o) {
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer (at most the verifier width); the draft policy (basalt/spec/draft_policy.hpp) takes one only where it pays.
     // --suffix-draft 0 turns it off.
-    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0 && !o.df2_nvfp4()) {
+    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0 && !o.df2_nvfp4() && !o.dfly_qsa()) {
         o.mtp_max_t = o.spec;
         o.spec = std::min(o.spec + 2, 8);   // kVerifySegMaxT
     }

@@ -25,6 +25,7 @@
 #include <cstdio>
 
 #include "basalt/core/expert_source.hpp"
+#include "basalt/models/qwen4exp/decode/dfly2_timing.hpp"
 #include "basalt/models/qwen4exp/decode/layer.hpp"
 #include "basalt/models/qwen4exp/decode/session.hpp"
 #include "basalt/models/qwen4exp/loop_hooks.hpp"
@@ -164,6 +165,16 @@ public:
     int dm_rows() const { return dm_rows_; }
     /// The stream its windows and commits run on.
     cudaStream_t stream() const { return cs_; }
+    /// The stream solo commit graphs run on.
+    cudaStream_t commit_stream() const { return cm_; }
+    /// Default-off DFly2-QSA per-window timing hook (null or disabled = zero overhead).
+    void set_dfly_timing(basalt::models::qwen4exp::DflyDecodeTiming* timing) {
+        dfly_timing_ = timing;
+        if (next_) next_->set_dfly_timing(timing);
+    }
+    /// Ground-truth verify graph/fallback metadata from the most recent window.
+    const basalt::models::qwen4exp::VerifyExecInfo& last_exec_info() const { return last_exec_; }
+    bool commit_async_mode() const;
 
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
@@ -414,6 +425,19 @@ public:
     int dflash_tap_slot(int64_t layer) const {
         for (size_t i = 0; i < dflash_tap_layers_.size(); ++i)
             if (dflash_tap_layers_[i] == layer) return (int) i;
+        return -1;
+    }
+    /// Opt-in DFly2-QSA per-layer QSA top-2048 selection capture (layers 23/27/31/35/39).
+    void set_dfly_qsa_taps(const std::vector<int>& layers) { dfly_qsa_tap_layers_ = layers; }
+    const int32_t* dfly_qsa_sel_tap(int slot) const {
+        if (dfly_sel_tap_ == nullptr || slot < 0 || (size_t) slot >= dfly_qsa_tap_layers_.size()) return nullptr;
+        return dfly_sel_tap_ + (size_t) slot * (size_t) max_t_ * (size_t) cap_;
+    }
+    int64_t dfly_qsa_sel_cap() const { return cap_; }
+    const float* head_mixed() const { return head_mixed_; }
+    int dfly_qsa_tap_slot(int64_t layer) const {
+        for (size_t i = 0; i < dfly_qsa_tap_layers_.size(); ++i)
+            if (dfly_qsa_tap_layers_[i] == layer) return (int) i;
         return -1;
     }
 
@@ -810,7 +834,11 @@ private:
     void* ple_q8_ = nullptr;     // a native PLE key's q8_1 rows: native_q8_1_bytes(N, T)
     std::vector<int> dflash_tap_layers_;
     float* dflash_tap_ = nullptr;   // [dflash_tap_layers.size()][max_t_][N]
+    std::vector<int> dfly_qsa_tap_layers_;
+    int32_t* dfly_sel_tap_ = nullptr;   // [dfly_qsa_tap_layers.size()][max_t_][cap_]
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
+    basalt::models::qwen4exp::DflyDecodeTiming* dfly_timing_ = nullptr;
+    basalt::models::qwen4exp::VerifyExecInfo last_exec_{};
 };
 
 /// The loaded hc8 table (model_file.hpp) has a copy of `name` of this shape.

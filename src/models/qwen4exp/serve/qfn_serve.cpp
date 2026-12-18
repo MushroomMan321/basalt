@@ -2,6 +2,7 @@
 // belong to, and the checks that run in place of serving.
 #include "basalt/model/batch_check.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/kernels/dflash2_q4.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "basalt/models/qwen4exp/loop_hooks.hpp"
 #include "../../../program/serve/session_engine.hpp"
@@ -77,9 +78,81 @@ int QfnEngine::init_slots() {
             basalt::log::error("basalt serve", "%s", err.c_str());
             return 1;
         }
+        const bool persist_tap =
+            basalt::core::exp_flag("prefill_df2_tap_persist", basalt::core::exp_flag("prefill_p1", 0.0)) != 0.0;
+        if (persist_tap && df2_prompt_tap_ == nullptr) {
+            const int64_t cap_rows = df2_w.ring_cells();
+            const size_t bytes = (size_t) cap_rows * kQ4Df2Targets * kQ4Df2Width * sizeof(uint16_t);
+            if (cudaMalloc((void**) &df2_prompt_tap_, bytes) == cudaSuccess) {
+                df2_prompt_cap_ = cap_rows;
+                df2_prompt_pinned_ = false;
+            } else {
+                (void) cudaGetLastError();
+                void* hp = nullptr;
+                void* dp = nullptr;
+                if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped) == cudaSuccess &&
+                    cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
+                    df2_prompt_host_ = hp;
+                    df2_prompt_tap_ = static_cast<uint16_t*>(dp);
+                    df2_prompt_cap_ = cap_rows;
+                    df2_prompt_pinned_ = true;
+                } else {
+                    if (hp) cudaFreeHost(hp);
+                    (void) cudaGetLastError();
+                }
+            }
+        }
     }
-    // the real MTP / the block drafter / the NVFP4 DFlash 2 engine drafts in the batch windows (a draft K/V per slot)
-    batch_spec = ((mtp_on && mtp.main_store() > 0) || df_on || df2_on) && o.batch > 0;
+    if (dfly_qsa_on) {
+        const basalt::core::OnDevice on0(0);
+        if (cudaStreamCreateWithFlags(&dfly_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&dfly_verify_ev_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&dfly_done_ev_, cudaEventDisableTiming) != cudaSuccess) {
+            err = std::string("qwen4exp dfly2-qsa stream: ") + cudaGetErrorString(cudaGetLastError());
+            basalt::log::error("basalt serve", "%s", err.c_str());
+            return 1;
+        }
+        dfly_done_armed_ = false;
+        dfly_tap_misses_ = 0;
+        const int n_slots = std::max(o.batch, 1);
+        dfly_qsa_slots.resize((size_t) n_slots);
+        for (int b = 0; b < n_slots; ++b) {
+            if (!dfly_qsa_slots[(size_t) b].init(dfly_qsa_w.dims(), err)) {
+                basalt::log::error("basalt serve", "%s", err.c_str());
+                return 1;
+            }
+        }
+        if (!dfly_qsa_runner.init(&dfly_qsa_w, err)) {
+            basalt::log::error("basalt serve", "%s", err.c_str());
+            return 1;
+        }
+        const int dfly_timing_mode = (int) basalt::core::exp_flag("dfly2_decode_timing", 0.0);
+        if (dfly_timing_mode > 0) {
+            const int cap = std::clamp((int) basalt::core::exp_flag("dfly2_decode_timing_cap", (double) kDflyTimingDefaultCap),
+                                       1, kDflyTimingMaxCap);
+            const bool emit_win = (dfly_timing_mode == 1) ||
+                                  (basalt::core::exp_flag("dfly2_decode_timing_jsonl", 0.0) > 0.0);
+            if (dfly_timing_.init((size_t) cap, emit_win, make_cuda_dfly_timing_ops(0))) {
+                dfly_req_seq_ = 1;
+                dfly_timing_.begin_request(dfly_req_seq_);
+                ver.set_dfly_timing(&dfly_timing_);
+                dfly_qsa_runner.set_timing(&dfly_timing_);
+                basalt::log::info("basalt serve",
+                                  "dfly2-qsa decode timing: enabled (mode=%d, cap=%d, per_window_jsonl=%d, init_event_errors=%d)",
+                                  dfly_timing_mode, cap, emit_win ? 1 : 0, dfly_timing_.init_event_errors());
+            }
+        }
+    }
+    if (!o.parity_logits.empty()) {
+        parity_logits_f_ = basalt::platform::open_file_utf8(o.parity_logits, "wb");
+        if (parity_logits_f_ == nullptr) {
+            basalt::log::error("basalt serve", "--parity-logits: cannot open %s for writing", o.parity_logits.c_str());
+            return 1;
+        }
+        parity_logits_buf_.resize((size_t) n_vocab);
+    }
+    // the real MTP / the block drafter / the NVFP4 DFlash 2 engine / BF16 DFly2-QSA drafts in the batch windows
+    batch_spec = ((mtp_on && mtp.main_store() > 0) || df_on || df2_on || dfly_qsa_on) && o.batch > 0;
     S_all = S;
     bt_draft = 0;
     bt_slotwin = 0;

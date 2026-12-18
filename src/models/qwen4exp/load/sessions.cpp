@@ -466,6 +466,30 @@ int sessions(Context& context) {
             return 1;
         }
     }
+    // Opt-in BF16 DFly2-QSA drafter (--dfly2-qsa <path>): validated and loaded before expert cache auto-sizing
+    // so the 32 GB resident expert floor is preserved (zero persistent drafter KV).
+    basalt::models::qwen4exp::DflyQsaWeights dfly_qsa_w;
+    const bool dfly_qsa_on = o.dfly_qsa() && o.spec >= 2;
+    if (dfly_qsa_on) {
+        DflyQsaCompatInputs compat;
+        compat.serve = o.serve;
+        compat.multi_gpu = multi_gpu || o.gpus.mode == basalt::program::GpuMode::Split;
+        compat.looped = (loop != nullptr && loop->on());
+        compat.kv = o.kv;
+        compat.kv_resident = o.kv_resident;
+        compat.dflash2_dir_given = !o.dflash2_dir.empty();
+        compat.drafter = o.drafter;
+        compat.dfly2_qsa_path = o.dfly2_qsa_path;
+        compat.conf_clip = o.dfly2_conf_clip;
+        if (!dfly2_qsa_check_runtime_compat(compat, err)) {
+            basalt::log::error("basalt generate", "%s", err.c_str());
+            return 2;
+        }
+        if (!dfly_qsa_w.load(o.dfly2_qsa_path, g, n_vocab, o.dfly2_conf_clip, err)) {
+            basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str());
+            return 1;
+        }
+    }
     // --grammar on: the token texts the grammar walks, read from the pack's tokenizer files
     std::optional<basalt::program::grammar::PackVocab> grammar_vocab;
     if (o.serve && o.grammar) {
@@ -513,6 +537,14 @@ int sessions(Context& context) {
                 return df2_w.finish(native_head, *ne, nullptr, e);
             });
         }
+        if (dfly_qsa_on) {
+            context.after->push_back([&dfly_qsa_w, &native_head](std::string& e) {
+                const basalt::core::OnDevice on(0);
+                const basalt::core::NativeEmbed* ne = basalt::core::native_embed();
+                if (!ne) { e = "qwen4exp dfly2-qsa: requires NativeEmbed"; return false; }
+                return dfly_qsa_w.bind_target(native_head, *ne, e);
+            });
+        }
         basalt::log::info("basalt generate", "native head: %s, %llu bytes, in %.1f s",
                      basalt::ggml_type_name((uint32_t) native_head.type()),
                      (unsigned long long) native_head.weight_bytes(),
@@ -541,6 +573,8 @@ int sessions(Context& context) {
     context.mtp_kv = &mtp_kv;
     context.df2_w = &df2_w;
     context.df2_on = &df2_on;
+    context.dfly_qsa_w = &dfly_qsa_w;
+    context.dfly_qsa_on = &dfly_qsa_on;
     context.n_vocab = &n_vocab;
     context.grammar_vocab = &grammar_vocab;
     context.native_head = &native_head;

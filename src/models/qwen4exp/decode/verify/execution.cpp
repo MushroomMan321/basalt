@@ -230,7 +230,38 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
     SessionState& ss = *ss_;
     if (pos0 + T > ss.qsa_states[ss.qsa_primary()].max_cells) { err = "verify: the window runs past the context"; return false; }
     refresh_ar();
+    const bool dtiming = (dfly_timing_ != nullptr && dfly_timing_->enabled() && next_ == nullptr);
+    const cudaGraphExec_t prev_exec = ar_off_ ? exec_nr_[T] : exec_[T];
+    const bool prev_stale = ar_off_ ? stale_nr_[T] : stale_[T];
+    const bool prev_commit_missing = (commit_exec_ == nullptr || stale_commit_);
+    const int64_t t_cap0 = dtiming ? dfly_timing_->now_ns() : 0;
     if (!capture(T, err) || !capture_commit(err)) return false;
+    const int64_t t_cap1 = dtiming ? dfly_timing_->now_ns() : 0;
+    if (dtiming) {
+        using Mode = basalt::models::qwen4exp::VerifyExecInfo::Mode;
+        last_exec_ = basalt::models::qwen4exp::VerifyExecInfo{};
+        last_exec_.rows = T;
+        last_exec_.segs = 1;
+        last_exec_.ar_zero_doorbell = ar_on();
+        last_exec_.doorbell_fallback = !ar_on();
+        last_exec_.pdl_used = basalt::kernels::pdl_requested() && !pdl_off_;
+        last_exec_.pdl_fallback = pdl_off_;
+        last_exec_.dm_on = (dm_ != nullptr);
+        last_exec_.commit_captured = prev_commit_missing;
+        last_exec_.capture_ms = static_cast<double>(t_cap1 - t_cap0) * 1e-6;
+        if (prev_exec == nullptr) {
+            last_exec_.mode = Mode::SoloGraphCaptureThenReplay;
+            last_exec_.reason = pdl_off_ ? "solo_cold_capture_pdl_fallback" : "solo_cold_capture_first_use";
+        } else if (prev_stale) {
+            last_exec_.mode = Mode::SoloGraphUpdateThenReplay;
+            last_exec_.reason = "solo_graph_update_stale_session";
+        } else {
+            last_exec_.mode = Mode::SoloGraphReplay;
+            if (ar_on()) last_exec_.reason = "solo_graph_replay_zero_doorbell_ar";
+            else if (all_resident_ && ar_off_) last_exec_.reason = "solo_graph_replay_doorbell_ar_off_evicted";
+            else last_exec_.reason = "solo_graph_replay_doorbell_non_resident";
+        }
+    }
     DecodeGaps& gm = decode_gaps();
     gm.mark(11);
     const Clock::time_point t0 = Clock::now();
@@ -291,7 +322,16 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
             ar_handoff();
         }
     }
+    const int64_t t_launch0 = dtiming ? dfly_timing_->now_ns() : 0;
+    if (dtiming) {
+        last_exec_.prep_ms = static_cast<double>(t_launch0 - t_cap1) * 1e-6;
+        dfly_timing_->record_event(basalt::models::qwen4exp::DflyEventSlot::kVerifyGraphStart, cs_);
+    }
     const cudaError_t le = cudaGraphLaunch(ar_off_ ? exec_nr_[T] : exec_[T], cs_);
+    if (dtiming) {
+        dfly_timing_->record_event(basalt::models::qwen4exp::DflyEventSlot::kVerifyGraphEnd, cs_);
+        last_exec_.launch_ms = static_cast<double>(dfly_timing_->now_ns() - t_launch0) * 1e-6;
+    }
     if (next_ == nullptr) dev.record(DecodeEvents::kVerifyPost, cs_);
     ms_launch += ms_since(tl);
     if (le != cudaSuccess) {
@@ -313,7 +353,11 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
                  sampler_list_len(sampling_.top_k, (int) n_vocab_) <= kSamplerNarrowMax;
     if (probe)
         for (int t = 0; t + 1 < T; ++t) h_q_[t] = tokens[t + 1];
+    if (dtiming) {
+        last_exec_.post_sample_eager = head_sampling_ && (sampled || hist_d_ != nullptr || biased) && le_ >= g.n_layers;
+    }
     if (early_sample) {
+        const int64_t t_ps0 = dtiming ? dfly_timing_->now_ns() : 0;
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
@@ -326,6 +370,10 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
         }
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
+        if (dtiming) {
+            dfly_timing_->record_event(basalt::models::qwen4exp::DflyEventSlot::kVerifyPostSampleEnd, cs_);
+            last_exec_.post_sample_ms += static_cast<double>(dfly_timing_->now_ns() - t_ps0) * 1e-6;
+        }
     }
     (void) cudaStreamQuery(cs_);
     if (post_launch_) { auto f = std::move(post_launch_); post_launch_ = nullptr; f(); }
@@ -363,9 +411,14 @@ bool Verifier::run_begin(int T, const int32_t* tokens, int64_t pos0, std::string
 
 // The host's side of the window: each layer's ring, served as the GPU reaches it.
 bool Verifier::run_serve(PoolMultiFn pool, void* user, std::string& err) {
+    const bool dtiming = (dfly_timing_ != nullptr && dfly_timing_->enabled() && next_ == nullptr);
+    const int64_t t_srv0 = dtiming ? dfly_timing_->now_ns() : 0;
     for (;;) {
         const int r = serve_poll(pool, user, err);
-        if (r != 0) return r > 0;
+        if (r != 0) {
+            if (dtiming) last_exec_.serve_ms += static_cast<double>(dfly_timing_->now_ns() - t_srv0) * 1e-6;
+            return r > 0;
+        }
         basalt::platform::cpu_relax();
     }
 }
@@ -521,7 +574,10 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
     // then releases every verifier's GPU waits (release_live_verifiers) before it ends the engine, so no spin kernel
     // outlives the process - which could leave the GPU in a lost state.  The wait itself stays a blocking sync: polling
     // with cudaStreamQuery here would cost decode time (a core calling the driver beside the expert workers).
+    const bool dtiming = (dfly_timing_ != nullptr && dfly_timing_->enabled() && next_ == nullptr);
+    const int64_t t_sync0 = dtiming ? dfly_timing_->now_ns() : 0;
     const cudaError_t se = cudaStreamSynchronize(cs_);
+    if (dtiming) last_exec_.sync_ms = static_cast<double>(dfly_timing_->now_ns() - t_sync0) * 1e-6;
     gm.mark(-1);
     std::string ple_err;
     const bool ple_ok = ple_worker_wait(ple_err);
@@ -568,6 +624,7 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
         return true;
     }
     if (head_sampling_ && (sampled || hist_d_ != nullptr || biased) && !early_sample) {
+        const int64_t t_ps0 = dtiming ? dfly_timing_->now_ns() : 0;
         SamplerParams sp = sampling_;
         sp.counter = (uint64_t) pos0;
         if (sampled) { sp.top_ids = m_top_; sp.n_top = kTopIds; }
@@ -575,10 +632,12 @@ bool Verifier::run_end(int32_t* out, std::string& err) {
             return false;
         sample_tokens_probe(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, probe ? m_q_ : nullptr,
                             probe ? T - 1 : 0, probe ? m_qp_ : nullptr, cs_);
+        if (dtiming) dfly_timing_->record_event(basalt::models::qwen4exp::DflyEventSlot::kVerifyPostSampleEnd, cs_);
         if (cudaStreamSynchronize(cs_) != cudaSuccess) {   // m_out_ is the mapped h_out_: synced, it is readable
             err = "verify: the head sampling failed";
             return false;
         }
+        if (dtiming) last_exec_.post_sample_ms += static_cast<double>(dfly_timing_->now_ns() - t_ps0) * 1e-6;
     }
     gm.mark(2);
     for (int t = 0; t < T; ++t) out[t] = ((volatile int32_t*) h_out_)[t];

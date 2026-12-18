@@ -20,6 +20,7 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/core/peer_experts.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
 #include <algorithm>
@@ -88,7 +89,7 @@ uint64_t gdn_qkv_bytes(size_t T) { return std::max<uint64_t>((uint64_t) T * C * 
 uint64_t gdn_set_bytes(size_t T) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<uint8_t>(gdn_qkv_bytes(T), ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
-    a.take<float>(T * HV, ok); a.take<uint8_t>(gdn_qkv_bytes(T), ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
+    a.take<float>(T * HV, ok); a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
     return a.used;
 }
 // the hyper-connection's rows kept between halves: the mix weights, the bottleneck, the normed residual and its scales
@@ -188,8 +189,11 @@ bool fp4_every_layer() {
 // GPU-grouped host-sync-free flat NVFP4 layout: holds BF16 H and FP4 H planes for all T * K rows (eliminating per-layer
 // cudaStreamSynchronize and CPU scatter while still shrinking total MoE scratch by removing unused GU & tiled Xq).
 bool fp4_fused_layout(size_t T, bool src) {
+    const bool p1_t6144 =
+        basalt::core::exp_flag("prefill_fp4_t6144", basalt::core::exp_flag("prefill_p1", 0.0)) != 0.0;
+    const int64_t min_t = p1_t6144 ? FP4_MIN_TOKENS : std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
     return src && fused::built() && !fused_ring() && fp4_every_layer() && ring_slots(T) > STAGE &&
-           (int64_t) T >= std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
+           (int64_t) T >= min_t;
 }
 // Rows of GU and H a group's products hold at once.  The FP4 path indexes them by the group's own rows and splits a
 // group above this cap (an expert has at most T rows); a chunk below FP4_MIN_TOKENS runs MMQ, which indexes them by
@@ -304,13 +308,18 @@ bool Prefill::carve(size_t T, void* alloc) {
         // one region for the attention half's and the MoE half's scratch (see gdn_set_bytes)
         const bool fz = fused_layout(T, m.src != nullptr);
         const bool fp4_fz = fp4_fused_layout(T, m.src != nullptr);
+        const bool base_fp4_fz =
+            fp4_fz && (int64_t) T >= std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS);
         const MoeBufs mb = moe_bufs(T, m.g->n_expert, fz, fp4_fz);
-        const uint64_t region = std::max({gdn_set_bytes(T), qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch,
-                                                                           m.attn_batch, s),
-                                          moe_set_bytes(T, m.g->n_expert, fz, fp4_fz), hc_set_bytes(T)});
+        const uint64_t gdn_b = gdn_set_bytes(T);
+        const uint64_t qsa_b = qsa_set_bytes(T, m.cap, m.max_blocks, m.sel_batch, m.attn_batch, s);
+        const uint64_t hc_b = hc_set_bytes(T);
+        const uint64_t region = std::max({gdn_b, qsa_b, moe_set_bytes(T, m.g->n_expert, fz, fp4_fz), hc_b});
+        const uint64_t base_region = std::max({gdn_b, qsa_b, moe_set_bytes(T, m.g->n_expert, fz, base_fp4_fz), hc_b});
         uint8_t* base = o.take<uint8_t>((size_t) region, ok);
         m.region = base;
         m.region_bytes = region;
+        m.ple_region_bytes = std::min(region, base_region);
         {
             // the hyper-connection's rows are only live between one half's end and the next half's mix, when the
             // region holds no scratch, and the embedding rows before the first layer's: they sit at its start
@@ -323,7 +332,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         Alloc a;
         a.base = base; a.cap = region; a.owned = &m.owned;
         m.qkv = (float*) a.take<uint8_t>(gdn_qkv_bytes(T), ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
-        m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = (float*) a.take<uint8_t>(gdn_qkv_bytes(T), ok);
+        m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
         m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * ZV, ok);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;

@@ -28,6 +28,9 @@ int main() {
     in = base;
     in.dflash2_dir_given = true;
     check(!nvfp4_drafter_by_default(in), "an explicit --dflash2 <dir> wins");
+    in = base;
+    in.dfly2_qsa_given = true;
+    check(!nvfp4_drafter_by_default(in), "an explicit --dfly2-qsa <path> wins");
     for (const int s : {0, 1}) {
         in = base;
         in.spec_given = true;

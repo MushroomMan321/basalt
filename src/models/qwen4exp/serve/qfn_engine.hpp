@@ -51,6 +51,7 @@
 #include "basalt/models/qwen4exp/decode/verify.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/models/qwen4exp/decode/dflash2_nvfp4.hpp"
+#include "basalt/models/qwen4exp/decode/dfly2_qsa.hpp"
 #include "basalt/models/qwen4exp/prefill/gemm.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/native_dense.hpp"
@@ -381,6 +382,7 @@ private:
     // commit while it runs beside the drafts, and the slots whose next cells wait for a prompt read beside them
     basalt::model::BatchShared slot_shared{};
     int32_t win_out[basalt::kernels::kVerifyMaxT] = {};
+    int32_t win_tok_[basalt::kernels::kVerifyMaxT] = {};
     int win_rows{};
     int win_segs{};
     bool commit_open{};
@@ -446,6 +448,8 @@ private:
     void make_view(basalt::core::SessionState& v, int b, size_t stage = 0);
     int32_t loan_plan(int64_t live, int64_t& chunk);
     void relend();
+    void free_own_all();
+    uint64_t own_cached_bytes() const;
     bool home_given_up(int64_t live, std::string& e);
     bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr);
     int64_t cache_floor_slots();
@@ -470,7 +474,7 @@ private:
     bool solo() const { return bslot_ss.empty(); }
     bool draft_cells() const { return mtp_on && (batch_spec || solo()); }
     int df_read_sess = 0;   ///< the block drafter's session a prompt read commits to (its slot)
-    bool has_drafter() const { return mtp_on || df_on || df2_on; }
+    bool has_drafter() const { return mtp_on || df_on || df2_on || dfly_qsa_on; }
     basalt::model::Result solo_window(int b, const basalt::model::DecodeRequest& r);
     /// A lone running slot's window on the solo path: binds the slot's view, its draft K/V; false: take a batch window
     const std::function<void()>* solo_hook_ = nullptr;   ///< run once the lone slot's draft kernels are launched
@@ -491,6 +495,7 @@ private:
     int bias_bound_ = -1;                         ///< the slot whose bias the verifier holds, -1: none set
     bool bias_any_ = false;                       ///< some slot has had a bias
     int32_t solo_out[basalt::kernels::kVerifySegMaxT] = {};
+    int32_t solo_tok_[basalt::kernels::kVerifySegMaxT] = {};
     int solo_rows_ = 0, solo_T_ = 0;
     int64_t solo_pos_ = 0;
     int32_t solo_draft_[basalt::core::kMtpChainMax + 16] = {};
@@ -501,6 +506,10 @@ private:
     // ---- DFlash 2 drafter state (per-slot KV rings + batch block drafter + non-blocking stream)
     cudaStream_t df2_stream_{};
     cudaEvent_t df2_tap_done_{};
+    uint16_t* df2_prompt_tap_{};
+    void* df2_prompt_host_{};
+    int64_t df2_prompt_cap_{};
+    bool df2_prompt_pinned_{};
     bool df2_tap_armed_{};
     bool df2_tap_unsynced_{};
     bool df2_defer_pending_{};
@@ -517,6 +526,26 @@ private:
     double df2_row_cost_{0.035};
     int df2_c4_cap_{0};
     int df2_c8_cap_{0};
+    // ---- Opt-in BF16 DFly2-QSA drafter state (zero persistent drafter KV; per-slot committed tap + shared runner)
+    cudaStream_t dfly_stream_{};
+    cudaEvent_t dfly_verify_ev_{};
+    cudaEvent_t dfly_done_ev_{};
+    bool dfly_done_armed_{};
+    std::vector<DflyQsaSlotTap> dfly_qsa_slots{};
+    DflyQsaRunner dfly_qsa_runner{};
+    int64_t dfly_tap_misses_{};
+    DflyDecodeTiming dfly_timing_{};
+    uint64_t dfly_req_seq_{};
+    bool dfly_wait_done(std::string& e);
+    bool dfly_capture_row(int b, int ver_row, int64_t committed_pos, std::string& e);
+    void dfly_invalidate_slot(int b);
+    void dfly_timing_on_prompt_end();
+    void dfly_timing_on_turn_end(uint64_t req_id, const char* trigger);
+    // ---- Opt-in --parity-logits exact committed-row full-vocab float32 target logits stream
+    std::FILE* parity_logits_f_{};
+    std::vector<float> parity_logits_buf_{};
+    bool in_read_windows_{};
+    bool parity_logits_write(int slot, int64_t pos, int32_t in_tok, int32_t out_tok, int ver_row, std::string& e);
     // ---- what a slot's session asks of the engine (qfn_slots.cpp)
     basalt::core::SessionState& slot_state(int b);
     bool zero_slot(int b, std::string& e);

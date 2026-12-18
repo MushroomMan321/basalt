@@ -269,9 +269,9 @@ const Kernel& kernel_for(const Call& c, int nt) {
 // The slice count from the call's shapes and the device alone (the T = 1..8 kernel's residency for every T and one group of
 // rows): the fewest rounds of items over the resident blocks times the chunks an item streams, plus its share of the
 // slices' sums.  A call of several groups takes the same slices, so a row's bits are those of a call of one group.
-Plan plan_for(const Call& c, int groups = 1) {
+Plan plan_for(const Call& c, int groups = 1, int nt = 1) {
     Plan p;
-    p.k = &kernel_for(c, 1);
+    p.k = &kernel_for(c, (!c.batch_independent && groups > 1) ? nt : 1);
     const int nm = p.k->nm, rs = p.k->rs;
     p.tiles = 0;
     if (nm == 2) p.tiles = (int) ((c.m[0].rows + rs - 1) / rs);
@@ -286,7 +286,7 @@ Plan plan_for(const Call& c, int groups = 1) {
     const int64_t R = resident(*p.k);
     const int cb = c.fmt == Format::Q8 ? p.k->ch : c.fmt == Format::Bf16 ? 2 * p.k->ch : p.k->ch / 2;   // weight bytes per row per chunk
     const double sums = 1.0 + 64.0 / cb;   // an item's fixed cost in chunks: its pipeline turn and its slice's sums
-    if (groups > 1) {   // one group's slices: a row's sums do not depend on the rows beside it
+    if (groups > 1 && c.batch_independent) {   // one group's slices: a row's sums do not depend on the rows beside it
         Plan one = plan_for(c);
         one.grid = (int) std::min<int64_t>((int64_t) one.tiles * one.ks * groups, R);
         return one;
@@ -398,7 +398,8 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         }
         return;
     }
-    const Plan p = plan_for(c, groups);
+    const int nt = T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1;   // 8-column tiles; a row's sums are the same in any
+    const Plan p = plan_for(c, groups, nt);
     if (c.n < 1 || c.n > kMaxMatrices || (c.epi == Epilogue::SwiGLU && (c.n != 2 || c.m[1].rows != c.m[0].rows)))
         refuse("matrices", c);
     if (c.act_out && c.epi != Epilogue::SwiGLU) refuse("bf16 rows out of a product other than SwiGLU", c);
@@ -411,7 +412,7 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
     const int64_t pr = part_rows(c);
     if (p.ks > 1 && ((size_t) groups * p.ks * kRows * pr > ws.partial_floats || (size_t) groups * p.tiles > ws.tickets_n))
         refuse("workspace too small", c);
-    const Kernel& k = kernel_for(c, T > 32 ? 8 : T > 16 ? 4 : T > 8 ? 2 : 1);   // 8-column tiles; a row's sums are the same in any
+    const Kernel& k = kernel_for(c, nt);
     resident(k);   // its smem allowance
     Args a{};
     int t0 = 0;

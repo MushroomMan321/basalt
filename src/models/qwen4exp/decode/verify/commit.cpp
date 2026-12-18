@@ -159,6 +159,7 @@ bool Verifier::capture_commit(std::string& err) {
 }
 
 void Verifier::set_commit_async(bool on) { g_commit_async = on; }
+bool Verifier::commit_async_mode() const { return g_commit_async && next_ == nullptr; }
 
 
 bool Verifier::commit_defer(int n_keep, std::string& err) {
@@ -195,8 +196,11 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         // after the window that produced the rows, on the commit's own stream
         cudaEventRecord(ev_commit_go_, cs_);
         cudaStreamWaitEvent(cm_, ev_commit_go_, 0);
+        const bool dtiming = (dfly_timing_ != nullptr && dfly_timing_->enabled() && next_ == nullptr);
         decode_events().record(DecodeEvents::kCommitPre, cm_);
+        if (dtiming) dfly_timing_->record_event(basalt::models::qwen4exp::DflyEventSlot::kCommitStart, cm_);
         const cudaError_t le = cudaGraphLaunch(commit_exec_, cm_);
+        if (dtiming) dfly_timing_->record_event(basalt::models::qwen4exp::DflyEventSlot::kCommitEnd, cm_);
         decode_events().record(DecodeEvents::kCommitPost, cm_);
         if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
         if (gs_split_ && gs_live_) {   // the peer's heads, on its stream behind its window
@@ -209,7 +213,12 @@ bool Verifier::commit(int n_keep, std::string& err, int parts) {
         // next written after the next window's results are read, i.e. after this graph has run.  Everything else waits
         // on commit_done_ (wait_commit).
         if (!g_commit_async || next_ != nullptr) {
+            const int64_t t_cs0 = dtiming ? dfly_timing_->now_ns() : 0;
             const cudaError_t se = cudaStreamSynchronize(cm_);
+            if (dtiming) {
+                if (auto* w = dfly_timing_->current())
+                    w->host_commit_sync_ms += static_cast<double>(dfly_timing_->now_ns() - t_cs0) * 1e-6;
+            }
             if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
             if (gs_split_ && gs_live_) {
                 const OnDevice on(gs_dev_);
@@ -254,7 +263,13 @@ bool Verifier::wait_commit(std::string& err) {
         const OnDevice on_device(device_);
         apply_lazy();
         commit_pending_ = false;
+        const bool dtiming = (dfly_timing_ != nullptr && dfly_timing_->enabled() && next_ == nullptr);
+        const int64_t t_wc0 = dtiming ? dfly_timing_->now_ns() : 0;
         const cudaError_t se = cudaEventSynchronize(commit_done_);
+        if (dtiming) {
+            if (auto* w = dfly_timing_->current())
+                w->host_commit_sync_ms += static_cast<double>(dfly_timing_->now_ns() - t_wc0) * 1e-6;
+        }
         if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
     }
     if (gs_commit_pending_) {

@@ -163,6 +163,10 @@ bool Prefill::Run::Chunk::qsa(const core::LayerView& v) {
             }
         }
     }
+    const int64_t layer = cur != nullptr ? cur->layer : -1;
+    if (owner.on_qsa_sel && layer >= 0 && layer < 64 && ((owner.qsa_sel_mask >> layer) & 1ull)) {
+        owner.on_qsa_sel(layer, m.sel_ids, m.cap, T, p0, m.cs);
+    }
     // debugging aid: BASALT_QSA_DUMP=path appends each chunk's selection (qsa layer, p0, T, cap, then T x cap ids) for a
     // comparison against another implementation's selected cells
     if (const char* dump = std::getenv("BASALT_QSA_DUMP")) {

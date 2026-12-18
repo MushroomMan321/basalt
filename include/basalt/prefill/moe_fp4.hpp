@@ -39,8 +39,12 @@ void quantize_f16(const uint16_t* x, const int32_t* bounds, const int32_t* tile_
 /// The plan of a layer's experts all at once (n <= 1024, rows grouped by expert, bounds on the device): tile_off as
 /// plan() gives it, and blk_off[0..n] the first GEMM block (two tiles, 128 rows) of each expert and the total.
 void plan_blocks(const int32_t* bounds, int n, int32_t* tile_off, int32_t* blk_off, void* stream);
-/// The most GEMM blocks plan_blocks can give for `rows` rows over n experts.
-inline int64_t max_blocks(int64_t rows, int n) { return (rows + 2 * kTileTokens - 1) / (2 * kTileTokens) + n; }
+/// The most GEMM blocks plan_blocks can give for `rows` rows over n experts (exact pigeonhole bound).
+inline int64_t max_blocks(int64_t rows, int n) {
+    if (rows <= 0 || n <= 0) return 0;
+    const int64_t m = rows < n ? rows : n;
+    return m + (rows - m) / (2 * kTileTokens);
+}
 
 /// Bytes of the token planes of `tokens` rows of `cols` values: the codes [tokens][cols / 2] (each 16 values' 8 bytes
 /// in order), then the UE4M3 scales [tokens][cols / 16].
@@ -122,8 +126,8 @@ int run_length(const Group& g, int i0, int64_t row_cap);
 /// The whole group as runs of at most `row_cap` rows each (H holds a run's rows); returns the number of runs.
 int run_group(const Group& g, int64_t row_cap, void* stream);
 
-/// Experts per host-sync-free flat NVFP4 batch (blob pointers travel in kernel params, 1 KB).
-constexpr int kMaxBatch = 128;
+/// Experts per host-sync-free flat NVFP4 batch (blob pointers travel in kernel params, 2 KB).
+constexpr int kMaxBatch = 256;
 
 /// GPU-grouped flat NVFP4 batch of up to kMaxBatch consecutive experts [e0, e0 + n):
 /// zero host syncs, zero per-group rebase/plan, packed blk_off grid (zero wasted empty blocks),
@@ -141,6 +145,7 @@ struct Batch {
     int64_t total_rows = 0;                 ///< T * K (upper bound for grid sizing)
     size_t down_off = 0, tail_off = 0;
     uint16_t* h_bf16 = nullptr;             ///< [T * K][ff] BF16 intermediate H (absolute rows)
+    float* h_f32 = nullptr;                 ///< optional [T * K][ff] FP32 intermediate H (bit-exact with Group::compute_fp4 for T < stream_all_min)
     void* a4h = nullptr;                    ///< H FP4 planes sized for (T * K, ff, E)
     float* gsh = nullptr;                   ///< H token scales sized for (T * K, E)
     float* dm = nullptr;                    ///< [T * K][H] FP32 down output (absolute rows)

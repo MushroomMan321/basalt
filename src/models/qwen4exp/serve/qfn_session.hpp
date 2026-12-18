@@ -14,6 +14,7 @@ public:
     basalt::model::Result decode_window(const basalt::model::DecodeRequest& r) override;
     basalt::model::Result prefill_chunk(const basalt::model::PrefillRequest& r) override;
     void end_prompt() override;
+    void on_turn_complete(uint64_t req_id) override;
     int prefill_window_rows() const override { return 0; }
     basalt::model::Result prepare() override { return {}; }
     int batch_rows() const override;
