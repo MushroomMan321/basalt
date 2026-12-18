@@ -465,6 +465,11 @@ model::Result NemoChonkForward::linear_bf16_or_mxfp8(const DevTensor* w, const _
                                                      int T, int N, int K, float clamp_relu2_scale) {
     if (!w || !w->ptr) return {model::Status::Error, "nemochonk: missing linear weight tensor"};
     if (w->type == kTypeMxfp8) {
+        if (T == 1 && (K % 128) == 0 && ((reinterpret_cast<uintptr_t>(w->ptr) & 31u) == 0u)) {
+            launch_mxfp8_planar_fused_t1_bf16(
+                x, static_cast<const uint8_t*>(w->ptr), y, N, K, clamp_relu2_scale, stream_);
+            return {};
+        }
         if (T <= kMaxWindowTokens) {
             launch_mxfp8_planar_mma_bf16(
                 x, static_cast<const uint8_t*>(w->ptr), y, T, N, K, clamp_relu2_scale,

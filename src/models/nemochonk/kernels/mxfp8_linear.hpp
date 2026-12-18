@@ -67,6 +67,16 @@ void launch_mxfp8_planar_dequant_to_bf16(
     int K,
     cudaStream_t stream);
 
+/// Single-launch fused 1x32 activation quantization + 256-bit planar MXFP8 GEMV for T = 1 decode.
+void launch_mxfp8_planar_fused_t1_bf16(
+    const __nv_bfloat16* x_bf16,
+    const uint8_t* w_planar,
+    __nv_bfloat16* y_bf16,
+    int N,
+    int K,
+    float clamp_relu2_scale,
+    cudaStream_t stream);
+
 /// Native Blackwell (`sm_120a`/`sm_121a`) planar MXFP8 Tensor Core linear (`kind::mxf8f6f4.block_scale.m16n8k32`)
 /// with PDL-overlapped 1x32 activation quantization, 256-bit `v8.u32 L1::no_allocate.L2::evict_first` row streaming,
 /// ticketed GPU-scope Split-K for small-N, and optional Clamped-ReLU^2 epilogue for T = 1..16.

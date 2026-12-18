@@ -457,6 +457,103 @@ __device__ void mxfp8_planar_dequant_v8ef_stage(
     reinterpret_cast<uint4*>(w_bf16)[idx] = out;
 }
 
+struct u32x8 {
+    uint32_t v[8];
+};
+
+__device__ __forceinline__ u32x8 ld_v8_u32_ef(const void* ptr) {
+    u32x8 out;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    asm volatile(
+        "ld.global.L1::no_allocate.L2::evict_first.v8.u32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];\n"
+        : "=r"(out.v[0]), "=r"(out.v[1]), "=r"(out.v[2]), "=r"(out.v[3]),
+          "=r"(out.v[4]), "=r"(out.v[5]), "=r"(out.v[6]), "=r"(out.v[7])
+        : "l"(ptr));
+#else
+    const uint4* p4 = static_cast<const uint4*>(ptr);
+    const uint4 lo = __ldcs(p4);
+    const uint4 hi = __ldcs(p4 + 1);
+    out.v[0] = lo.x; out.v[1] = lo.y; out.v[2] = lo.z; out.v[3] = lo.w;
+    out.v[4] = hi.x; out.v[5] = hi.y; out.v[6] = hi.z; out.v[7] = hi.w;
+#endif
+    return out;
+}
+
+// Single-launch fused 1x32 dynamic MXFP8 act quant + 256-bit planar MXFP8 GEMV for T = 1.
+// Each lane owns one 32-element sub-block per 1024-element stride for 100% coalesced 32B loads.
+template <int WARPS>
+__device__ void mxfp8_planar_fused_t1_stage(
+    int row_block,
+    int tid,
+    const __nv_bfloat16* __restrict__ x_bf16,
+    const uint8_t* __restrict__ w_codes,
+    const uint8_t* __restrict__ w_scales,
+    __nv_bfloat16* __restrict__ y_bf16,
+    int N,
+    int K,
+    float clamp_scale,
+    float inv_clamp) {
+    extern __shared__ uint32_t smem_raw[];
+    const int n_blocks = K / 128;
+    const int n_u32 = K / 4;
+    const int n_groups = K / 32;
+
+    uint32_t* sx_u32 = smem_raw;
+    float* sxs = reinterpret_cast<float*>(smem_raw + n_u32);
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int sb = lane >> 3;
+
+    for (int b = warp; b < n_blocks; b += WARPS) {
+        const uint2 raw = *reinterpret_cast<const uint2*>(x_bf16 + b * 128 + lane * 4);
+        const float4 v = bf16x4_to_f4(raw);
+        float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+        amax = subwarp8_reduce_max(amax);
+        uint8_t e8m0 = 0;
+        float inv_s = 0.0f;
+        ue8m0_from_amax(amax, e8m0, inv_s);
+        sx_u32[b * 32 + lane] = f32x4_to_e4m3x4(v.x * inv_s, v.y * inv_s, v.z * inv_s, v.w * inv_s);
+        if ((lane & 7) == 0) {
+            sxs[b * 4 + sb] = ue8m0_to_f32(e8m0);
+        }
+    }
+    __syncthreads();
+
+    const int row = row_block * WARPS + warp;
+    if (row >= N) return;
+
+    const u32x8* w_row_v8 = reinterpret_cast<const u32x8*>(w_codes + static_cast<size_t>(row) * K);
+    const uint8_t* ws_row = w_scales + static_cast<size_t>(row) * n_groups;
+    const u32x8* sx_v8 = reinterpret_cast<const u32x8*>(sx_u32);
+
+    float acc = 0.0f;
+    for (int g = lane; g < n_groups; g += 32) {
+        const u32x8 wv = ld_v8_u32_ef(w_row_v8 + g);
+        const float sw = ue8m0_to_f32(__ldcs(ws_row + g));
+        const float sc = sw * sxs[g];
+        const u32x8 xv = sx_v8[g];
+        float p = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float4 wf = e4m3x4_to_f4(wv.v[j]);
+            const float4 xf = e4m3x4_to_f4(xv.v[j]);
+            p = fmaf(wf.x, xf.x, fmaf(wf.y, xf.y, fmaf(wf.z, xf.z, fmaf(wf.w, xf.w, p))));
+        }
+        acc = fmaf(p, sc, acc);
+    }
+
+    float sum = warp_reduce_sum(acc);
+    if (lane == 0) {
+        if (clamp_scale > 0.0f) {
+            const float c = clamp_scale * tanhf(sum * inv_clamp);
+            const float r = fmaxf(0.0f, c);
+            sum = r * r;
+        }
+        y_bf16[row] = __float2bfloat16(sum);
+    }
+}
+
 }  // namespace
 
 extern "C" __global__ __launch_bounds__(kBlockThreads) void quant_act_mxfp8_1x32_kernel(
@@ -615,6 +712,20 @@ extern "C" __global__ __launch_bounds__(kBlockThreads) void mxfp8_planar_dequant
     mxfp8_planar_dequant_v8ef_stage(idx, total, w_codes, w_scales, w_bf16);
 }
 
+extern "C" __global__ __launch_bounds__(128) void mxfp8_planar_fused_t1_v8_w4_kernel(
+    const __nv_bfloat16* __restrict__ x_bf16,
+    const uint8_t* __restrict__ w_codes,
+    const uint8_t* __restrict__ w_scales,
+    __nv_bfloat16* __restrict__ y_bf16,
+    int N,
+    int K,
+    float clamp_scale,
+    float inv_clamp) {
+    mxfp8_planar_fused_t1_stage<4>(
+        static_cast<int>(blockIdx.x), static_cast<int>(threadIdx.x),
+        x_bf16, w_codes, w_scales, y_bf16, N, K, clamp_scale, inv_clamp);
+}
+
 void launch_bf16_to_mxfp8_planar_pack(
     const __nv_bfloat16* w_bf16,
     uint8_t* w_planar,
@@ -652,6 +763,23 @@ void launch_mxfp8_planar_dequant_to_bf16(
     const int grid = static_cast<int>((total_vec8 + kBlockThreads - 1) / kBlockThreads);
     const uint8_t* w_scales = w_planar + static_cast<size_t>(N) * K;
     mxfp8_planar_dequant_v8ef_kernel<<<grid, kBlockThreads, 0, stream>>>(w_planar, w_scales, w_bf16, total_vec8);
+}
+
+void launch_mxfp8_planar_fused_t1_bf16(
+    const __nv_bfloat16* x_bf16,
+    const uint8_t* w_planar,
+    __nv_bfloat16* y_bf16,
+    int N,
+    int K,
+    float clamp_relu2_scale,
+    cudaStream_t stream) {
+    if (N <= 0 || K <= 0 || (K % 128) != 0) return;
+    const float inv_clamp = (clamp_relu2_scale > 0.0f) ? (1.0f / clamp_relu2_scale) : 0.0f;
+    const size_t smem = static_cast<size_t>(K) + static_cast<size_t>(K / 32) * sizeof(float);
+    const uint8_t* w_scales = w_planar + static_cast<size_t>(N) * K;
+    const dim3 grid(static_cast<unsigned>((N + 3) / 4));
+    mxfp8_planar_fused_t1_v8_w4_kernel<<<grid, 128, smem, stream>>>(
+        x_bf16, w_planar, w_scales, y_bf16, N, K, clamp_relu2_scale, inv_clamp);
 }
 
 void launch_bf16_to_mxfp8_pack(

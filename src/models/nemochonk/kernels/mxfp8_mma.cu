@@ -540,9 +540,10 @@ __device__ void mxfp8_planar_mma_w1_stage(
             // First constant weight fetch overlapped with quant_act via PDL!
             basalt::kernels::pdl_wait();
         }
-        __syncwarp();
+        __syncthreads();
 
         const int b0 = c * CHUNK_B;
+#pragma unroll 1
         for (int bc = 0; bc < CHUNK_B; ++bc) {
             const uint32_t raw_sfa = (sfa_row < valid_rows)
                 ? __ldg(ws_base + static_cast<size_t>(sfa_row) * n_blocks + (b0 + bc))
@@ -580,7 +581,7 @@ __device__ void mxfp8_planar_mma_w1_stage(
             do_ks.template operator()<2>();
             do_ks.template operator()<3>();
         }
-        __syncwarp();
+        __syncthreads();
     }
 
     if constexpr (!ALLOW_SPLITK) {
@@ -629,7 +630,7 @@ __device__ void mxfp8_planar_mma_w1_stage(
         st_partial(r0 + group + 8, nt * 8 + tig * 2 + 1, acc[nt][3]);
     }
     asm volatile("fence.acq_rel.gpu;" ::: "memory");
-    __syncwarp();
+    __syncthreads();
 
     int is_last = 0;
     const int ticket_idx = tok_block * grid_x + row_block;
@@ -656,7 +657,7 @@ __device__ void mxfp8_planar_mma_w1_stage(
             red(r0 + group + 8, nt * 8 + tig * 2);
             red(r0 + group + 8, nt * 8 + tig * 2 + 1);
         }
-        __syncwarp();
+        __syncthreads();
         if (lane == 0) {
             asm volatile("st.release.gpu.s32 [%0], 0;" :: "l"(tickets + ticket_idx) : "memory");
         }
@@ -680,6 +681,28 @@ extern "C" __global__ void __launch_bounds__(32, 6) mxfp8_planar_mma_n16_c8_kern
     __nv_bfloat16* __restrict__ y_bf16, float* __restrict__ splitk_buf, int32_t* __restrict__ tickets,
     int num_tokens, int N, int K, int k_splits, float clamp_scale, float inv_clamp) {
     mxfp8_planar_mma_w1_stage<2, 8, false>(
+        static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y), static_cast<int>(blockIdx.z),
+        static_cast<int>(gridDim.x), k_splits, static_cast<int>(threadIdx.x),
+        x_u32, xs_u32, w_codes, w_scales_u32, y_bf16, splitk_buf, tickets, num_tokens, N, K, clamp_scale, inv_clamp);
+}
+
+extern "C" __global__ void __launch_bounds__(32, 12) mxfp8_planar_mma_n8_c4_kernel(
+    const uint32_t* __restrict__ x_u32, const uint32_t* __restrict__ xs_u32,
+    const uint8_t* __restrict__ w_codes, const uint32_t* __restrict__ w_scales_u32,
+    __nv_bfloat16* __restrict__ y_bf16, float* __restrict__ splitk_buf, int32_t* __restrict__ tickets,
+    int num_tokens, int N, int K, int k_splits, float clamp_scale, float inv_clamp) {
+    mxfp8_planar_mma_w1_stage<1, 4, false>(
+        static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y), static_cast<int>(blockIdx.z),
+        static_cast<int>(gridDim.x), k_splits, static_cast<int>(threadIdx.x),
+        x_u32, xs_u32, w_codes, w_scales_u32, y_bf16, splitk_buf, tickets, num_tokens, N, K, clamp_scale, inv_clamp);
+}
+
+extern "C" __global__ void __launch_bounds__(32, 12) mxfp8_planar_mma_n16_c4_kernel(
+    const uint32_t* __restrict__ x_u32, const uint32_t* __restrict__ xs_u32,
+    const uint8_t* __restrict__ w_codes, const uint32_t* __restrict__ w_scales_u32,
+    __nv_bfloat16* __restrict__ y_bf16, float* __restrict__ splitk_buf, int32_t* __restrict__ tickets,
+    int num_tokens, int N, int K, int k_splits, float clamp_scale, float inv_clamp) {
+    mxfp8_planar_mma_w1_stage<2, 4, false>(
         static_cast<int>(blockIdx.x), static_cast<int>(blockIdx.y), static_cast<int>(blockIdx.z),
         static_cast<int>(gridDim.x), k_splits, static_cast<int>(threadIdx.x),
         x_u32, xs_u32, w_codes, w_scales_u32, y_bf16, splitk_buf, tickets, num_tokens, N, K, clamp_scale, inv_clamp);
@@ -755,14 +778,43 @@ void launch_mxfp8_planar_mma_bf16(
         mxfp8_quant_act_u32_kernel, dim3(static_cast<unsigned>(num_tokens * n_blocks)), dim3(32), 0, stream,
         x_bf16, act_u32_scratch, act_scale_scratch, K);
 
+    static thread_local int cached_dev = -1;
+    static thread_local int cached_sm_count = 48;
+    int cur_dev = 0;
+    if (cudaGetDevice(&cur_dev) == cudaSuccess && cur_dev != cached_dev) {
+        int sms = 48;
+        if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, cur_dev) == cudaSuccess && sms > 0) {
+            cached_sm_count = sms;
+        }
+        cached_dev = cur_dev;
+    }
+
     const int row_blocks = (N + kMmaRowsPerWarp - 1) / kMmaRowsPerWarp;
-    const bool use_c8 = ((n_blocks & 7) == 0) && (row_blocks >= 96);
-    const bool use_c4 = !use_c8 && ((n_blocks & 3) == 0);
+    const bool high_sm = (cached_sm_count >= 96);
+    const bool has_splitk = (splitk_scratch != nullptr && tickets_scratch != nullptr);
+    const int n_chunks_c4 = n_blocks / 4;
+
+    bool use_c8 = false;
+    bool use_c4_nosk = false;
+    bool use_c4_sk = false;
     int k_splits = 1;
-    if (use_c4 && splitk_scratch != nullptr && tickets_scratch != nullptr) {
-        const int n_chunks = n_blocks / 4;
-        if (row_blocks <= 32 && n_chunks >= 4) k_splits = 4;
-        else if (row_blocks < 96 && n_chunks >= 2) k_splits = 2;
+
+    if (high_sm) {
+        if ((n_blocks & 3) == 0) {
+            if (has_splitk && row_blocks < 2 * cached_sm_count && n_chunks_c4 >= 2) {
+                use_c4_sk = true;
+                k_splits = (n_chunks_c4 >= 4) ? 4 : 2;
+            } else {
+                use_c4_nosk = true;
+            }
+        }
+    } else {
+        use_c8 = ((n_blocks & 7) == 0) && (row_blocks >= 96);
+        use_c4_sk = !use_c8 && ((n_blocks & 3) == 0);
+        if (use_c4_sk && has_splitk) {
+            if (row_blocks <= 32 && n_chunks_c4 >= 4) k_splits = 4;
+            else if (row_blocks < 96 && n_chunks_c4 >= 2) k_splits = 2;
+        }
     }
 
     if (num_tokens <= 8) {
@@ -772,7 +824,12 @@ void launch_mxfp8_planar_mma_bf16(
                 mxfp8_planar_mma_n8_c8_kernel, grid, dim3(32), 0, stream,
                 act_u32_scratch, act_scale_scratch, w_planar, w_scales_u32, y_bf16, splitk_scratch, tickets_scratch,
                 num_tokens, N, K, 1, clamp_relu2_scale, inv_clamp);
-        } else if (use_c4) {
+        } else if (use_c4_nosk) {
+            basalt::kernels::launch_pdl(
+                mxfp8_planar_mma_n8_c4_kernel, grid, dim3(32), 0, stream,
+                act_u32_scratch, act_scale_scratch, w_planar, w_scales_u32, y_bf16, splitk_scratch, tickets_scratch,
+                num_tokens, N, K, 1, clamp_relu2_scale, inv_clamp);
+        } else if (use_c4_sk) {
             basalt::kernels::launch_pdl(
                 mxfp8_planar_mma_n8_c4_sk_kernel, grid, dim3(32), 0, stream,
                 act_u32_scratch, act_scale_scratch, w_planar, w_scales_u32, y_bf16, splitk_scratch, tickets_scratch,
@@ -791,7 +848,12 @@ void launch_mxfp8_planar_mma_bf16(
                 mxfp8_planar_mma_n16_c8_kernel, grid, dim3(32), 0, stream,
                 act_u32_scratch, act_scale_scratch, w_planar, w_scales_u32, y_bf16, splitk_scratch, tickets_scratch,
                 num_tokens, N, K, 1, clamp_relu2_scale, inv_clamp);
-        } else if (use_c4) {
+        } else if (use_c4_nosk) {
+            basalt::kernels::launch_pdl(
+                mxfp8_planar_mma_n16_c4_kernel, grid, dim3(32), 0, stream,
+                act_u32_scratch, act_scale_scratch, w_planar, w_scales_u32, y_bf16, splitk_scratch, tickets_scratch,
+                num_tokens, N, K, 1, clamp_relu2_scale, inv_clamp);
+        } else if (use_c4_sk) {
             basalt::kernels::launch_pdl(
                 mxfp8_planar_mma_n16_c4_sk_kernel, grid, dim3(32), 0, stream,
                 act_u32_scratch, act_scale_scratch, w_planar, w_scales_u32, y_bf16, splitk_scratch, tickets_scratch,

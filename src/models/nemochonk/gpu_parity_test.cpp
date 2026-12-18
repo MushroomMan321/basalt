@@ -509,7 +509,7 @@ bool test_mxfp8_linear() {
     auto* d_w = to_dev(w_packed);
     uint8_t *d_w_planar = nullptr;
     uint8_t *d_qx = nullptr, *d_ex = nullptr;
-    __nv_bfloat16 *d_y = nullptr, *d_wbf16 = nullptr, *d_y_gemm = nullptr, *d_y_mma = nullptr;
+    __nv_bfloat16 *d_y = nullptr, *d_wbf16 = nullptr, *d_y_gemm = nullptr, *d_y_mma = nullptr, *d_y_t1 = nullptr;
     float* d_sk = nullptr;
     int32_t* d_tk = nullptr;
     cudaMalloc(&d_w_planar, w_packed.size());
@@ -519,6 +519,7 @@ bool test_mxfp8_linear() {
     cudaMalloc(&d_wbf16, N * K * 2);
     cudaMalloc(&d_y_gemm, M * N * 2);
     cudaMalloc(&d_y_mma, M * N * 2);
+    cudaMalloc(&d_y_t1, N * 2);
     cudaMalloc(&d_sk, 8 * M * N * sizeof(float));
     cudaMalloc(&d_tk, 4096 * sizeof(int32_t));
     cudaMemset(d_tk, 0, 4096 * sizeof(int32_t));
@@ -526,6 +527,7 @@ bool test_mxfp8_linear() {
     launch_mxfp8_repack_planar(d_w, d_w_planar, N, K, nullptr);
     launch_quant_act_mxfp8_1x32(d_x, d_qx, d_ex, M, K, nullptr);
     launch_mxfp8_linear_gemv(d_qx, d_ex, d_w, d_y, M, N, K, nullptr);
+    launch_mxfp8_planar_fused_t1_bf16(d_x, d_w_planar, d_y_t1, N, K, 0.0f, nullptr);
     launch_mxfp8_planar_mma_bf16(
         d_x, d_w_planar, d_y_mma, M, N, K, 0.0f,
         reinterpret_cast<uint32_t*>(d_qx), reinterpret_cast<uint32_t*>(d_ex), d_sk, d_tk, nullptr);
@@ -548,13 +550,15 @@ bool test_mxfp8_linear() {
 
     auto ey = compare_f32(bf16_vec_to_f32(from_dev(reinterpret_cast<uint16_t*>(d_y), M * N)), ref_y);
     auto em = compare_f32(bf16_vec_to_f32(from_dev(reinterpret_cast<uint16_t*>(d_y_mma), M * N)), ref_y);
+    std::vector<float> ref_y_row0(ref_y.begin(), ref_y.begin() + N);
+    auto et1 = compare_f32(bf16_vec_to_f32(from_dev(reinterpret_cast<uint16_t*>(d_y_t1), N)), ref_y_row0);
     auto eg = compare_f32(bf16_vec_to_f32(from_dev(reinterpret_cast<uint16_t*>(d_y_gemm), M * N)), ref_y);
-    std::printf("[mxfp8_linear] ex_diff=%d/%zu qx_diff=%d/%zu | gemv rel=%.2e | planar_mma rel=%.2e max=%.2e | planar_dq+cublas rel=%.2e\n",
-                ex_diff, ref_ex.size(), qx_diff, ref_qx.size(), ey.rel_l2, em.rel_l2, em.max_abs, eg.rel_l2);
+    std::printf("[mxfp8_linear] ex_diff=%d/%zu qx_diff=%d/%zu | gemv rel=%.2e | planar_t1 rel=%.2e max=%.2e | planar_mma rel=%.2e max=%.2e | planar_dq+cublas rel=%.2e\n",
+                ex_diff, ref_ex.size(), qx_diff, ref_qx.size(), ey.rel_l2, et1.rel_l2, et1.max_abs, em.rel_l2, em.max_abs, eg.rel_l2);
 
     cudaFree(d_x); cudaFree(d_w); cudaFree(d_w_planar); cudaFree(d_qx); cudaFree(d_ex);
-    cudaFree(d_y); cudaFree(d_wbf16); cudaFree(d_y_gemm); cudaFree(d_y_mma); cudaFree(d_sk); cudaFree(d_tk);
-    return ex_diff == 0 && ey.rel_l2 < 5e-3 && em.rel_l2 < 5e-3 && eg.rel_l2 < 5e-2;
+    cudaFree(d_y); cudaFree(d_wbf16); cudaFree(d_y_gemm); cudaFree(d_y_mma); cudaFree(d_y_t1); cudaFree(d_sk); cudaFree(d_tk);
+    return ex_diff == 0 && ey.rel_l2 < 5e-3 && et1.rel_l2 < 5e-3 && em.rel_l2 < 5e-3 && eg.rel_l2 < 5e-2;
 }
 
 }  // namespace
