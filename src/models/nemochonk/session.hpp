@@ -27,9 +27,13 @@ public:
     model::Result decode_kept(ModelSession* const* sessions, const int* kept, int n) override;
 
     int max_window() const override;
+    bool window_cold() const override;
+    double window_capture_ms() const override;
     bool copy_drafts() const override { return true; }
 
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override;
+    model::Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos,
+                              const int* n, int count) override;
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) override;
     model::Result set_logit_bias(const float* bias) override;
     bool slot_logit_bias() const override { return true; }

@@ -75,6 +75,7 @@ int main(int argc, char** argv) {
     bool offload_32g = false;
     bool q80_screen = true;
     bool no_overlap = false;
+    bool pack_gdp_mxfp8 = true;
     int diag_vram = -1;
     int vram_reserve_mib = 2048;
     std::string save_logits_path;
@@ -95,6 +96,10 @@ int main(int argc, char** argv) {
             q80_screen = true;
         } else if (a == "--no-overlap") {
             no_overlap = true;
+        } else if (a == "--pack-gdp-mxfp8") {
+            pack_gdp_mxfp8 = true;
+        } else if (a == "--no-pack-gdp-mxfp8") {
+            pack_gdp_mxfp8 = false;
         } else if (a == "--save-logits" && i + 1 < argc) {
             save_logits_path = argv[++i];
         } else if (a == "--ref-logits" && i + 1 < argc) {
@@ -111,6 +116,7 @@ int main(int argc, char** argv) {
     opts->mtp_adaptive = false;  // Force depth=3 even in 32GB offload parity test to verify MTP correctness!
     opts->vision_mode = VisionMode::Off;
     opts->prefix_cache = true;
+    opts->pack_gdp_mxfp8 = pack_gdp_mxfp8;
     ad->finish_flags(*opts_base);
 
     model::LoadRequest req;

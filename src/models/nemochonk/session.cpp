@@ -39,6 +39,14 @@ int NemoChonkSession::max_window() const {
     return d > 0 ? (1 + d) : 1;
 }
 
+bool NemoChonkSession::window_cold() const {
+    return fwd_ ? fwd_->last_window_cold() : false;
+}
+
+double NemoChonkSession::window_capture_ms() const {
+    return fwd_ ? fwd_->last_window_capture_ms() : 0.0;
+}
+
 int NemoChonkSession::effective_mtp_depth(double vram_hit_rate) const {
     return adaptive_mtp_depth(model_.config().mtp_depth, vram_hit_rate, model_.config().mtp_adaptive);
 }
@@ -95,9 +103,10 @@ model::Result NemoChonkSession::prefill_chunk(const model::PrefillRequest& r) {
     if (r.pos == 0) current_pos_ = 0;
 
     int done = 0;
+    const int chunk_cap = fwd_->prefill_chunk_cap();
     while (done < r.n_tokens) {
         if (r.stop && r.stop()) break;
-        const int cur = std::min(kPrefillChunk, r.n_tokens - done);
+        const int cur = std::min(chunk_cap, r.n_tokens - done);
         if (model::Result res = fwd_->run_trunk(r.tokens + done, cur, r.pos + done,
                                                 /*compute_logits=*/false, /*save_gdp_snapshots=*/false);
             !res.ok()) {
@@ -145,10 +154,14 @@ model::Result NemoChonkSession::decode_batch(ModelSession* const* sessions, cons
 }
 
 model::Result NemoChonkSession::decode_kept(ModelSession* const* sessions, const int* kept, int n) {
+    if (n <= 0) return {};
+    auto* lead = dynamic_cast<NemoChonkSession*>(sessions[0]);
+    NemoChonkForward* exec_fwd = (lead && lead->fwd_) ? lead->fwd_.get() : fwd_.get();
     for (int i = 0; i < n; ++i) {
         auto* s = dynamic_cast<NemoChonkSession*>(sessions[i]);
         if (!s || !s->fwd_) continue;
-        if (model::Result res = s->fwd_->commit_window(kept[i]); !res.ok()) return res;
+        NemoChonkForward* runner = exec_fwd ? exec_fwd : s->fwd_.get();
+        if (model::Result res = runner->commit_window_on(s->fwd_.get(), kept[i]); !res.ok()) return res;
         s->current_pos_ = s->fwd_->committed_pos();
     }
     return {};
@@ -159,6 +172,41 @@ model::Result NemoChonkSession::draft_begin(int32_t anchor, int64_t pos, int n) 
     pending_draft_conf_.clear();
     if (!fwd_ || model_.config().mtp_depth <= 0 || !model_.geo().has_mtp) return {};
     return fwd_->draft(anchor, pos, n, pending_draft_ids_, pending_draft_conf_);
+}
+
+model::Result NemoChonkSession::draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos,
+                                            const int* n, int count) {
+    if (count <= 0) return {};
+    if (count == 1) return peers[0]->draft_begin(anchors[0], pos[0], n[0]);
+    if (!fwd_ || model_.config().mtp_depth <= 0 || !model_.geo().has_mtp) {
+        for (int i = 0; i < count; ++i) {
+            if (auto* s = dynamic_cast<NemoChonkSession*>(peers[i])) {
+                s->pending_draft_ids_.clear();
+                s->pending_draft_conf_.clear();
+            }
+        }
+        return {};
+    }
+    std::vector<NemoChonkSession*> ss(static_cast<size_t>(count));
+    std::vector<NemoChonkForward*> fwds(static_cast<size_t>(count));
+    std::vector<std::vector<int32_t>> out_ids(static_cast<size_t>(count));
+    std::vector<std::vector<float>> out_conf(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        ss[static_cast<size_t>(i)] = dynamic_cast<NemoChonkSession*>(peers[i]);
+        if (!ss[static_cast<size_t>(i)] || !ss[static_cast<size_t>(i)]->fwd_) {
+            return {model::Status::Error, "nemochonk: invalid session in draft_batch"};
+        }
+        fwds[static_cast<size_t>(i)] = ss[static_cast<size_t>(i)]->fwd_.get();
+    }
+    if (model::Result res = fwd_->draft_batch(fwds.data(), anchors, pos, n, count, out_ids.data(), out_conf.data());
+        !res.ok()) {
+        return res;
+    }
+    for (int i = 0; i < count; ++i) {
+        ss[static_cast<size_t>(i)]->pending_draft_ids_ = std::move(out_ids[static_cast<size_t>(i)]);
+        ss[static_cast<size_t>(i)]->pending_draft_conf_ = std::move(out_conf[static_cast<size_t>(i)]);
+    }
+    return {};
 }
 
 model::Result NemoChonkSession::draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed& need) {

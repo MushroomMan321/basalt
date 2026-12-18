@@ -16,6 +16,7 @@ struct NemoChonkOptions final : program::CommonOptions {
     int mtp_depth = 3;
     bool mtp_adaptive = true;
     bool pack_mxfp8_on_load = true;
+    bool pack_gdp_mxfp8 = true;
     VisionMode vision_mode = VisionMode::CpuStage;
     bool prefix_cache = true;
 };

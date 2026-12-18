@@ -119,6 +119,14 @@ public:
             o->pack_mxfp8_on_load = true;
             return true;
         }
+        if (a == "--pack-gdp-mxfp8") {
+            o->pack_gdp_mxfp8 = true;
+            return true;
+        }
+        if (a == "--no-pack-gdp-mxfp8") {
+            o->pack_gdp_mxfp8 = false;
+            return true;
+        }
         if (a == "--vision") {
             const char* peek = args.peek();
             if (peek && (std::strcmp(peek, "resident") == 0 || std::strcmp(peek, "cpu-stage") == 0 ||

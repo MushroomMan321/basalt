@@ -7,6 +7,7 @@
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "models/nemochonk/kernels/mxfp8_linear.hpp"
 #include "models/nemochonk/kernels/nemochonk_ops.hpp"
 #include "models/nemochonk/session.hpp"
 
@@ -341,15 +342,36 @@ bool NemoChonkModel::fuse_gdp_inputs(std::string& err) {
         }
         DevTensor dt;
         dt.name = pfx + "gdp_in.weight";
-        dt.ptr = fused_ptr;
-        dt.type = 30;
-        dt.bytes = total_bytes;
         dt.shape = {static_cast<uint64_t>(g.n_embd), total_rows};
+        if (cfg_.pack_gdp_mxfp8 && (g.n_embd % 128 == 0)) {
+            const uint64_t mx8_bytes = total_rows * static_cast<uint64_t>(g.n_embd / 128) * 132ull;
+            void* mx8_ptr = nullptr;
+            if (cudaMalloc(&mx8_ptr, mx8_bytes) == cudaSuccess) {
+                launch_bf16_to_mxfp8_pack(
+                    static_cast<const __nv_bfloat16*>(fused_ptr),
+                    static_cast<uint8_t*>(mx8_ptr),
+                    static_cast<int>(total_rows), g.n_embd, nullptr);
+                cudaDeviceSynchronize();
+                cudaFree(fused_ptr);
+                dt.ptr = mx8_ptr;
+                dt.type = 46;
+                dt.bytes = mx8_bytes;
+            } else {
+                dt.ptr = fused_ptr;
+                dt.type = 30;
+                dt.bytes = total_bytes;
+            }
+        } else {
+            dt.ptr = fused_ptr;
+            dt.type = 30;
+            dt.bytes = total_bytes;
+        }
         dev_.emplace(dt.name, std::move(dt));
         ++fused_count;
     }
     if (fused_count > 0) {
-        basalt::log::info("nemochonk", "fused 6 BF16 GDP input projections -> 1 matrix across %d GDP blocks (0 extra VRAM)", fused_count);
+        basalt::log::info("nemochonk", "fused 6 BF16 GDP input projections -> 1 %s matrix across %d GDP blocks",
+                          cfg_.pack_gdp_mxfp8 ? "MXFP8" : "BF16", fused_count);
     }
     return true;
 }
