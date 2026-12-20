@@ -111,7 +111,8 @@ void launch_gdp_rank3_fast(
     const int32_t* d_active_slot = nullptr,
     int ssm_ring_stride = 0,
     int conv_ring_stride = 0,
-    int ring_slots = 0);
+    int ring_slots = 0,
+    const __nv_bfloat16* db_buf = nullptr);
 
 struct GdpBatchSlot {
     float* ssm_state;
@@ -126,7 +127,7 @@ struct GdpBatchSlots {
     GdpBatchSlot s[16];
 };
 
-/// Batched multi-slot GDP decode/verify (1..16 slots, each with 1..4 tokens) in 3 single grid-z launches (zero H2D).
+/// Batched multi-slot GDP decode/verify (1..16 slots, each with 1..4 tokens) in a single fused grid-z launch (zero H2D).
 void launch_gdp_rank3_fast_batch(
     const __nv_bfloat16* gdp_in_buf,
     int in_stride,
@@ -145,6 +146,7 @@ void launch_gdp_rank3_fast_batch(
     int n_heads,
     int d_conv,
     float norm_eps,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    const __nv_bfloat16* db_buf = nullptr);
 
 }  // namespace basalt::models::nemochonk

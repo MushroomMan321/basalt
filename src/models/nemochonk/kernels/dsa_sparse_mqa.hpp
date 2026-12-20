@@ -26,7 +26,7 @@ void launch_dsa_indexer_prep_cache(
     float amax_floor,
     cudaStream_t stream);
 
-/// Quantize MQA K and V ([num_tokens, 256] BF16) into the 528B/token paged FP8 KV cache
+/// Quantize MQA K and V ([num_tokens, 256] BF16, row stride `kv_stride`) into the 528B/token paged FP8 KV cache
 /// (`[256 B K_fp8 | 256 B V_fp8 | 4 x FP32 upward pow2 scales]`) at `slot_mapping[t]`.
 void launch_dsa_kv_write_528(
     const __nv_bfloat16* k_mqa,
@@ -34,6 +34,27 @@ void launch_dsa_kv_write_528(
     const int32_t* slot_mapping,
     uint8_t* kv_cache_528,
     int num_tokens,
+    cudaStream_t stream,
+    int kv_stride = 256);
+
+/// Fused DSA 528B FP8 KV cache write + Indexer Q FP8 quant + K LayerNorm/132B cache write in 1 launch (288 threads/tok).
+void launch_dsa_kv_and_indexer_prep_528(
+    const __nv_bfloat16* k_mqa,
+    const __nv_bfloat16* v_mqa,
+    int kv_stride,
+    const __nv_bfloat16* q_idx,
+    const __nv_bfloat16* k_idx,
+    const __nv_bfloat16* w_idx,
+    const float* k_norm_w,
+    const float* k_norm_b,
+    const int32_t* slot_mapping,
+    uint8_t* kv_cache_528,
+    uint8_t* q_idx_fp8,
+    float* w_eff_out,
+    uint8_t* idx_k_cache_132,
+    int num_tokens,
+    float k_norm_eps,
+    float amax_floor,
     cudaStream_t stream);
 
 /// Compute 4-head FP8 ReLU indexer scores for each query token `t` against cached keys `0 .. seq_lens[t]-1`:
@@ -82,7 +103,9 @@ void launch_dsa_sparse_mqa_attn(
     int topk,
     cudaStream_t stream,
     float* split_scratch = nullptr,
-    int n_heads = 16);
+    int n_heads = 16,
+    int q_stride = 0,
+    bool compact_gpu = false);
 
 /// Multi-session DSA cache table (up to 16 concurrent sessions, passed by value) for single-launch batched DSA.
 struct DsaBatchCaches {
@@ -113,6 +136,25 @@ void launch_dsa_kv_write_528_batch(
     const int32_t* slot_mapping,
     DsaBatchCaches caches,
     int num_tokens,
+    cudaStream_t stream,
+    int kv_stride = 256);
+
+void launch_dsa_kv_and_indexer_prep_528_batch(
+    const __nv_bfloat16* k_mqa,
+    const __nv_bfloat16* v_mqa,
+    int kv_stride,
+    const __nv_bfloat16* q_idx,
+    const __nv_bfloat16* k_idx,
+    const __nv_bfloat16* w_idx,
+    const float* k_norm_w,
+    const float* k_norm_b,
+    const int32_t* slot_mapping,
+    uint8_t* q_idx_fp8,
+    float* w_eff_out,
+    DsaBatchCaches caches,
+    int num_tokens,
+    float k_norm_eps,
+    float amax_floor,
     cudaStream_t stream);
 
 void launch_dsa_indexer_score_batch(
@@ -134,7 +176,8 @@ void launch_dsa_sparse_mqa_attn_batch(
     int topk,
     cudaStream_t stream,
     float* split_scratch = nullptr,
-    int n_heads = 16);
+    int n_heads = 16,
+    int q_stride = 0);
 
 /// Split fused QKV `[T, q_dim + 2 * kv_dim]` (or KV `[T, 2 * kv_dim]` when `q_dim == 0`) into contiguous buffers.
 void launch_dsa_split_qkv_bf16(

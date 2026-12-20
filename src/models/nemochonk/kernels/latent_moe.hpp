@@ -113,6 +113,17 @@ void launch_mxfp4_reduce_pairs_det(
     int n_lat,
     cudaStream_t stream);
 
+/// Fused canonical ascending rank-order FP32 reduction + Latent RMSNorm (`[T * top_k, 768] FP32 -> [T, 768] BF16`).
+void launch_mxfp4_reduce_pairs_rmsnorm_det(
+    const float* partial_pairs,
+    const float* norm_w,
+    __nv_bfloat16* y_normed,
+    int num_tokens,
+    int top_k,
+    int n_lat,
+    float eps,
+    cudaStream_t stream);
+
 /// Latent RMSNorm (`y_lat` [num_tokens, n_lat] FP32 -> BF16 normed for `routed_expert_up_proj`).
 void launch_latent_rmsnorm(
     const float* y_lat_accum,

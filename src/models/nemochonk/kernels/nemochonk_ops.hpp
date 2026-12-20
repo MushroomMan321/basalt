@@ -138,14 +138,15 @@ void launch_bf16_to_q8_0_rows(
     int n_cols,
     cudaStream_t stream);
 
-/// Write BF16 K and V ([num_tokens, 256]) into MTP's BF16 KV cache ([max_seq, 512] BF16) at `slot_mapping[t]`.
+/// Write BF16 K and V ([num_tokens, 256], row stride `kv_stride`) into MTP's BF16 KV cache ([max_seq, 512] BF16) at `slot_mapping[t]`.
 void launch_dsa_kv_write_bf16(
     const __nv_bfloat16* k_mqa,
     const __nv_bfloat16* v_mqa,
     const int32_t* slot_mapping,
     __nv_bfloat16* kv_cache_bf16,
     int num_tokens,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int kv_stride = 256);
 
 /// Sparse NoPE MQA attention (`16Q/1KV, d=256, scale=1/16`) over MTP's BF16 KV cache.
 /// When `split_scratch != nullptr` (sized `num_tokens * 16 * 8 * 258` floats), uses 8-way Split-K (128 CTAs/token).
@@ -158,7 +159,8 @@ void launch_dsa_sparse_mqa_attn_bf16(
     int topk,
     cudaStream_t stream,
     float* split_scratch = nullptr,
-    int n_heads = 16);
+    int n_heads = 16,
+    int q_stride = 0);
 
 /// Multi-session BF16 KV table for batched MTP.0 DSA (up to 16 concurrent sessions).
 struct MtpKvBatchCaches {
@@ -173,7 +175,8 @@ void launch_dsa_kv_write_bf16_batch(
     const int32_t* slot_mapping,
     MtpKvBatchCaches caches,
     int num_tokens,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    int kv_stride = 256);
 
 void launch_dsa_sparse_mqa_attn_bf16_batch(
     const __nv_bfloat16* q_mqa,
@@ -184,7 +187,8 @@ void launch_dsa_sparse_mqa_attn_bf16_batch(
     int topk,
     cudaStream_t stream,
     float* split_scratch = nullptr,
-    int n_heads = 16);
+    int n_heads = 16,
+    int q_stride = 0);
 
 /// CUDA Graph Conditional IF controller for MTP drafting (1..16 slots): evaluates per-slot cumulative
 /// `prod_{i=0..step} conf[i*B + slot] >= thresh`, masks stopped slots' future conf to `-1.0f` and future
@@ -201,13 +205,20 @@ bool launch_mtp_draft_cond(
     cudaStream_t stream,
     float drop0_thresh = 0.0f);
 
+/// Split count for multi-CTA deterministic FP32 argmax (`launch_argmax_f32`).
+inline constexpr int kArgmaxSplits = 32;
+
 /// FP32 argmax over [num_tokens, vocab_size] logits -> `out_ids[num_tokens]`.
+/// When `part_vals` and `part_ids` (`num_tokens * kArgmaxSplits` entries each) are provided and
+/// `vocab_size >= 16384`, uses 32-way split-vocab vectorized `float4` reduction (bit-exact with 1-CTA path).
 void launch_argmax_f32(
     const float* logits,
     int32_t* out_ids,
     int num_tokens,
     int vocab_size,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    float* part_vals = nullptr,
+    int32_t* part_ids = nullptr);
 
 /// FP32 argmax + calibrated top-1 softmax probability over [num_tokens, vocab_size] logits.
 void launch_argmax_softmax_f32(

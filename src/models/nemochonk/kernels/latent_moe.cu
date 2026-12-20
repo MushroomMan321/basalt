@@ -328,11 +328,39 @@ __device__ __forceinline__ float mxfp4_row_dot_smem_f32_warp(
     return warp_reduce_sum(acc);
 }
 
-// Shared W1 body: 8 warps x 2 rows/warp = 16 rows/CTA (2560 CTAs at T=1, 100% occupancy).
+__device__ __forceinline__ void pdl_launch_dependents() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+}
+
+template <typename KernelT, typename... Args>
+inline void launch_pdl_kernel(KernelT kernel, dim3 grid, dim3 block, cudaStream_t stream, Args... args) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.dynamicSmemBytes = 0;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr[1];
+    attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr[0].val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = attr;
+    cfg.numAttrs = 1;
+    cudaLaunchKernelEx(&cfg, kernel, args...);
+}
+
+// Shared W1 body: 8 warps x 2 rows/warp = 16 rows/CTA.
 constexpr int kW1Warps = 8;
 constexpr int kW1RowsPerWarp = 2;
 constexpr int kW1RowsPerCta = kW1Warps * kW1RowsPerWarp;
 
+template <bool USE_PDL = false>
 __device__ __forceinline__ void mxfp4_w1_body(
     int active_idx,
     int row_block,
@@ -344,6 +372,7 @@ __device__ __forceinline__ void mxfp4_w1_body(
     int n_ff,
     float clamp_scale,
     float inv_clamp) {
+    if constexpr (USE_PDL) pdl_launch_dependents();
     __shared__ __align__(16) float sx[kMaxLatSmem];
     __shared__ __align__(32) uint32_t s_w_cta[16 * 102];  // 6,528 B = 204 u32x8 for 16 rows x 408 B
 
@@ -483,7 +512,7 @@ constexpr int kW2Threads = kW2Warps * 32;
 constexpr int kW2RowsPerWarp = 1;
 constexpr int kW2RowsPerCta = kW2Warps * kW2RowsPerWarp;
 
-template <bool WRITE_PARTIAL = false>
+template <bool WRITE_PARTIAL = false, bool USE_PDL = false>
 __device__ __forceinline__ void mxfp4_w2_body(
     int active_idx,
     int row_block,
@@ -496,6 +525,7 @@ __device__ __forceinline__ void mxfp4_w2_body(
     float* __restrict__ y_lat_accum,
     int n_lat,
     int n_ff) {
+    if constexpr (USE_PDL) pdl_launch_dependents();
     __shared__ __align__(16) __nv_bfloat16 smid[kMaxFfSmem];
     __shared__ __align__(32) uint32_t s_w32[kW2Warps][272];  // 1,088 B = 34 u32x8 (64 MXFP4 blocks) per warp
     const int warp = tid >> 5;
@@ -513,6 +543,8 @@ __device__ __forceinline__ void mxfp4_w2_body(
         if (lane < 2) p0_extra = ld_v8_u32_ef(src0 + 32 + lane);
     }
 
+    if constexpr (USE_PDL) pdl_wait();
+
     const __nv_bfloat16* mid = mid_in + static_cast<size_t>(active_idx) * n_ff;
     const int n_ff_u4 = n_ff >> 3;
     const uint4* src_u4 = reinterpret_cast<const uint4*>(mid);
@@ -526,58 +558,58 @@ __device__ __forceinline__ void mxfp4_w2_body(
         if (lane < 2) dst_v8[32 + lane] = p0_extra;
     }
     __syncthreads();
-    if (row >= n_lat) return;
+    if (row < n_lat) {
+        float dot = 0.0f;
+        if (fast_v8) {
+            const u32x8* src1 = reinterpret_cast<const u32x8*>(w2_row + 1088u);
+            u32x8 p1 = ld_v8_u32_ef(src1 + lane);
+            u32x8 p1_extra{};
+            if (lane < 2) p1_extra = ld_v8_u32_ef(src1 + 32 + lane);
 
-    float dot = 0.0f;
-    if (fast_v8) {
-        const u32x8* src1 = reinterpret_cast<const u32x8*>(w2_row + 1088u);
-        u32x8 p1 = ld_v8_u32_ef(src1 + lane);
-        u32x8 p1_extra{};
-        if (lane < 2) p1_extra = ld_v8_u32_ef(src1 + 32 + lane);
-
-        const int sub_b = lane >> 2;    // 0..7
-        const int j0 = (lane & 3) * 4;  // 0, 4, 8, 12
-        const uint8_t* w_bytes = reinterpret_cast<const uint8_t*>(s_w32[warp]);
-        u32x8* dst_v8 = reinterpret_cast<u32x8*>(s_w32[warp]);
-        float acc = 0.0f;
+            const int sub_b = lane >> 2;    // 0..7
+            const int j0 = (lane & 3) * 4;  // 0, 4, 8, 12
+            const uint8_t* w_bytes = reinterpret_cast<const uint8_t*>(s_w32[warp]);
+            u32x8* dst_v8 = reinterpret_cast<u32x8*>(s_w32[warp]);
+            float acc = 0.0f;
 #pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            if (half == 1) {
-                __syncwarp();
-                dst_v8[lane] = p1;
-                if (lane < 2) dst_v8[32 + lane] = p1_extra;
-                __syncwarp();
+            for (int half = 0; half < 2; ++half) {
+                if (half == 1) {
+                    __syncwarp();
+                    dst_v8[lane] = p1;
+                    if (lane < 2) dst_v8[32 + lane] = p1_extra;
+                    __syncwarp();
+                }
+                for (int b_off = 0; b_off < 64; b_off += 8) {
+                    const int b_cur = half * 64 + b_off + sub_b;
+                    const uint8_t* my_blk = w_bytes + (b_off + sub_b) * kMxfp4BlockBytes;
+                    const float d = ue8m0_to_f32(my_blk[0]);
+                    const uint2 raw_lo = *reinterpret_cast<const uint2*>(smid + b_cur * 32 + j0);
+                    const uint2 raw_hi = *reinterpret_cast<const uint2*>(smid + b_cur * 32 + 16 + j0);
+                    const float2 xl0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_lo.x));
+                    const float2 xl1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_lo.y));
+                    const float2 xh0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_hi.x));
+                    const float2 xh1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_hi.y));
+                    const float2 f0 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 0]));
+                    const float2 f1 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 1]));
+                    const float2 f2 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 2]));
+                    const float2 f3 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 3]));
+                    float sub_acc = f0.x * xl0.x + f0.y * xh0.x;
+                    sub_acc = fmaf(f1.x, xl0.y, fmaf(f1.y, xh0.y, sub_acc));
+                    sub_acc = fmaf(f2.x, xl1.x, fmaf(f2.y, xh1.x, sub_acc));
+                    sub_acc = fmaf(f3.x, xl1.y, fmaf(f3.y, xh1.y, sub_acc));
+                    acc = fmaf(sub_acc, d, acc);
+                }
             }
-            for (int b_off = 0; b_off < 64; b_off += 8) {
-                const int b_cur = half * 64 + b_off + sub_b;
-                const uint8_t* my_blk = w_bytes + (b_off + sub_b) * kMxfp4BlockBytes;
-                const float d = ue8m0_to_f32(my_blk[0]);
-                const uint2 raw_lo = *reinterpret_cast<const uint2*>(smid + b_cur * 32 + j0);
-                const uint2 raw_hi = *reinterpret_cast<const uint2*>(smid + b_cur * 32 + 16 + j0);
-                const float2 xl0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_lo.x));
-                const float2 xl1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_lo.y));
-                const float2 xh0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_hi.x));
-                const float2 xh1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw_hi.y));
-                const float2 f0 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 0]));
-                const float2 f1 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 1]));
-                const float2 f2 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 2]));
-                const float2 f3 = half2_u32_to_f2(e2m1x2_half2(my_blk[1 + j0 + 3]));
-                float sub_acc = f0.x * xl0.x + f0.y * xh0.x;
-                sub_acc = fmaf(f1.x, xl0.y, fmaf(f1.y, xh0.y, sub_acc));
-                sub_acc = fmaf(f2.x, xl1.x, fmaf(f2.y, xh1.x, sub_acc));
-                sub_acc = fmaf(f3.x, xl1.y, fmaf(f3.y, xh1.y, sub_acc));
-                acc = fmaf(sub_acc, d, acc);
-            }
-        }
-        dot = warp_reduce_sum(acc);
-    } else {
-        dot = mxfp4_row_dot_smem_bf16_warp(w2_row, smid, s_w32[warp], n_blocks, lane);
-    }
-    if (lane == 0) {
-        if constexpr (WRITE_PARTIAL) {
-            y_lat_accum[static_cast<size_t>(active_idx) * n_lat + row] = dot * weight;
+            dot = warp_reduce_sum(acc);
         } else {
-            atomicAdd(&y_lat_accum[static_cast<size_t>(tok) * n_lat + row], dot * weight);
+            dot = mxfp4_row_dot_smem_bf16_warp(w2_row, smid, s_w32[warp], n_blocks, lane);
+        }
+        if (lane == 0) {
+            if constexpr (WRITE_PARTIAL) {
+                y_lat_accum[static_cast<size_t>(active_idx) * n_lat + row] = dot * weight;
+            } else {
+                atomicAdd(&y_lat_accum[static_cast<size_t>(tok) * n_lat + row], dot * weight);
+            }
         }
     }
 }
@@ -1103,8 +1135,8 @@ extern "C" __global__ __launch_bounds__(256) void mxfp4_nongated_w1_indexed_kern
     const int tok = active_idx / top_k;
     const int32_t eid = topk_ids[active_idx];
     const __nv_bfloat16* x_row = h_lat + static_cast<size_t>(tok) * n_lat;
-    mxfp4_w1_body(active_idx, blockIdx.x, threadIdx.x, layer_expert_table[eid], x_row, mid_out,
-                  n_lat, n_ff, clamp_scale, inv_clamp);
+    mxfp4_w1_body<true>(active_idx, blockIdx.x, threadIdx.x, layer_expert_table[eid], x_row, mid_out,
+                        n_lat, n_ff, clamp_scale, inv_clamp);
 }
 
 extern "C" __global__ __launch_bounds__(kW2Threads) void mxfp4_nongated_w2_indexed_kernel(
@@ -1120,8 +1152,8 @@ extern "C" __global__ __launch_bounds__(kW2Threads) void mxfp4_nongated_w2_index
     const int active_idx = blockIdx.y;
     const int tok = active_idx / top_k;
     const int32_t eid = topk_ids[active_idx];
-    mxfp4_w2_body<false>(active_idx, blockIdx.x, threadIdx.x, layer_expert_table[eid], w2_offset,
-                         tok, topk_weights[active_idx], mid_in, y_lat_accum, n_lat, n_ff);
+    mxfp4_w2_body<false, true>(active_idx, blockIdx.x, threadIdx.x, layer_expert_table[eid], w2_offset,
+                               tok, topk_weights[active_idx], mid_in, y_lat_accum, n_lat, n_ff);
 }
 
 extern "C" __global__ __launch_bounds__(kW2Threads) void mxfp4_nongated_w2_indexed_det_kernel(
@@ -1136,8 +1168,8 @@ extern "C" __global__ __launch_bounds__(kW2Threads) void mxfp4_nongated_w2_index
     int n_ff) {
     const int active_idx = blockIdx.y;
     const int32_t eid = topk_ids[active_idx];
-    mxfp4_w2_body<true>(active_idx, blockIdx.x, threadIdx.x, layer_expert_table[eid], w2_offset,
-                        0, topk_weights[active_idx], mid_in, partial_pairs, n_lat, n_ff);
+    mxfp4_w2_body<true, true>(active_idx, blockIdx.x, threadIdx.x, layer_expert_table[eid], w2_offset,
+                              0, topk_weights[active_idx], mid_in, partial_pairs, n_lat, n_ff);
 }
 
 extern "C" __global__ __launch_bounds__(256) void latent_rmsnorm_kernel(
@@ -1345,7 +1377,8 @@ void launch_mxfp4_nongated_w2_indexed(
     const int n_active = num_tokens * top_k;
     if (n_active <= 0 || n_lat <= 0 || n_ff <= 0) return;
     const dim3 grid((n_lat + kW2RowsPerCta - 1) / kW2RowsPerCta, n_active);
-    mxfp4_nongated_w2_indexed_kernel<<<grid, kW2Threads, 0, stream>>>(
+    launch_pdl_kernel(
+        mxfp4_nongated_w2_indexed_kernel, grid, dim3(kW2Threads), stream,
         layer_expert_table, w2_offset, topk_ids, topk_weights, mid_in, y_lat_accum, top_k, n_lat, n_ff);
 }
 
@@ -1364,7 +1397,8 @@ void launch_mxfp4_nongated_w2_indexed_det(
     const int n_active = num_tokens * top_k;
     if (n_active <= 0 || n_lat <= 0 || n_ff <= 0) return;
     const dim3 grid((n_lat + kW2RowsPerCta - 1) / kW2RowsPerCta, n_active);
-    mxfp4_nongated_w2_indexed_det_kernel<<<grid, kW2Threads, 0, stream>>>(
+    launch_pdl_kernel(
+        mxfp4_nongated_w2_indexed_det_kernel, grid, dim3(kW2Threads), stream,
         layer_expert_table, w2_offset, topk_ids, topk_weights, mid_in, partial_pairs, top_k, n_lat, n_ff);
 }
 

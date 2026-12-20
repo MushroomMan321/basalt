@@ -228,6 +228,8 @@ private:
     std::unordered_map<uint64_t, int> trunk_graph_seen_;
     std::unordered_map<uint64_t, cudaGraphExec_t> draft_graphs_;
     std::unordered_map<uint64_t, int> draft_graph_seen_;
+    std::unordered_map<uint64_t, cudaGraphExec_t> mtp_kv_graphs_;
+    std::unordered_map<uint64_t, int> mtp_kv_graph_seen_;
 
     // 32 GDP recurrent states + concatenated [16896, 4] conv weights + 4-slot MTP rollback snapshots
     std::vector<float*> ssm_state_;
@@ -349,6 +351,8 @@ private:
     float* d_logit_bias_ = nullptr;           // [n_vocab] optional request logit bias
     bool logit_bias_on_ = false;
     int32_t* d_picks_ = nullptr;              // [kMaxWindowTokens]
+    float* d_argmax_val_ = nullptr;           // [kMaxWindowTokens * kArgmaxSplits]
+    int32_t* d_argmax_idx_ = nullptr;         // [kMaxWindowTokens * kArgmaxSplits]
     int32_t* d_history_ = nullptr;
     size_t d_history_cap_ = 0;
     __nv_bfloat16* mtp_eh_ = nullptr;         // [kPrefillChunk, 2 * D]
@@ -387,6 +391,8 @@ private:
     int64_t last_draft_pos_ = -1;
     int32_t last_draft_token_ = -1;
     int last_window_n_ = 0;
+    int last_window_logit_off_ = 0;
+    int last_batch_total_rows_ = 0;
     int64_t last_window_pos_ = 0;
     bool last_window_has_snaps_ = false;
     bool last_window_cold_ = false;

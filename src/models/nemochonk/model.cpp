@@ -197,6 +197,10 @@ bool NemoChonkModel::build_draft_q80_screen(std::string& err) {
         int sms = 0;
         if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device_) == cudaSuccess && sms > 0 && sms < 96) {
             n_vocab = 98304;
+        } else if (n_vocab > 131072) {
+            // Core BPE prose + code tokens fit in the lower 131,072 entries; capping halves draft screen bandwidth
+            // while target verification stays exact over the full vocabulary.
+            n_vocab = 131072;
         }
     }
     draft_head_vocab_ = static_cast<int>(n_vocab);
