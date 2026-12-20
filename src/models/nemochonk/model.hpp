@@ -89,6 +89,7 @@ public:
     const void* draft_head_screen() const { return draft_head_screen_; }
     int draft_head_vocab() const { return draft_head_vocab_; }
     const void* vision_dev() const { return vision_dev_; }
+    bool has_trunk_overlay() const { return has_trunk_overlay_; }
 
 private:
     struct PendingColSlice {
@@ -106,6 +107,7 @@ private:
     bool load_col_sliced_tensors(std::string& err);
     bool load_tp_experts(std::string& err);
     bool build_draft_q80_screen(std::string& err);
+    bool apply_trunk_overlay(std::string& err);
     bool fuse_gdp_inputs(std::string& err);
     bool repack_mxfp8_planar(std::string& err);
     bool fuse_dsa_qkv(std::string& err);
@@ -142,6 +144,7 @@ private:
     void* draft_head_screen_ = nullptr;
     int draft_head_vocab_ = 0;
     void* vision_dev_ = nullptr;   ///< non-null only when --vision resident
+    bool has_trunk_overlay_ = false;
 };
 
 }  // namespace basalt::models::nemochonk

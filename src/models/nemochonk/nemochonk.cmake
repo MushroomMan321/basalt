@@ -17,6 +17,7 @@ add_library(nemochonk_kernels STATIC
     src/models/nemochonk/kernels/dsa_sparse_mqa.cu
     src/models/nemochonk/kernels/latent_moe.cu
     src/models/nemochonk/kernels/mxfp8_linear.cu
+    src/models/nemochonk/kernels/exl3_linear.cu
     src/models/nemochonk/kernels/nemochonk_ops.cu
 )
 target_include_directories(nemochonk_kernels
@@ -27,6 +28,7 @@ target_link_libraries(nemochonk_kernels PUBLIC nemochonk_kernels_a ${_gpu_runtim
 add_library(model_nemochonk STATIC
     src/models/nemochonk/adapter.cpp
     src/models/nemochonk/pack.cpp
+    src/models/nemochonk/overlay.cpp
     src/models/nemochonk/model.cpp
     src/models/nemochonk/forward.cpp
     src/models/nemochonk/session.cpp
@@ -78,13 +80,23 @@ if(BUILD_TESTING)
     target_link_libraries(nemochonk_cpu_offload_oracle_test PRIVATE kernels_cpu platform)
     basalt_cpu_test(NAME nemochonk_cpu_offload_oracle_test COMMAND nemochonk_cpu_offload_oracle_test)
 
+    add_executable(nemochonk_overlay_test
+        src/models/nemochonk/overlay_test.cpp
+        src/models/nemochonk/overlay.cpp
+    )
+    target_include_directories(nemochonk_overlay_test
+        PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include
+    )
+    target_link_libraries(nemochonk_overlay_test PRIVATE kernels_cpu platform warnings)
+    basalt_cpu_test(NAME nemochonk_overlay_test COMMAND nemochonk_overlay_test)
+
     add_executable(nemochonk_gpu_parity_test
         src/models/nemochonk/gpu_parity_test.cpp
     )
     target_include_directories(nemochonk_gpu_parity_test
         PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include ${_gpu_include_directories}
     )
-    target_link_libraries(nemochonk_gpu_parity_test PRIVATE nemochonk_kernels ${_gpu_runtime_target} CUDA::cublas)
+    target_link_libraries(nemochonk_gpu_parity_test PRIVATE nemochonk_kernels kernels_cpu ${_gpu_runtime_target} CUDA::cublas)
 
     add_executable(nemochonk_e2e_parity_test
         src/models/nemochonk/e2e_parity_test.cpp

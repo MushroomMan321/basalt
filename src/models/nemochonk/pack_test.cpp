@@ -87,6 +87,7 @@ static void test_adapter_flags() {
         "--pack-mxfp8-on-load",
         "--vision", "cpu-stage",
         "--prefix-cache",
+        "--trunk-overlay", "/tmp/test_overlay.ncto",
     };
     const int argc = static_cast<int>(sizeof(argv_raw) / sizeof(argv_raw[0]));
     std::vector<char*> argv(argc);
@@ -108,6 +109,7 @@ static void test_adapter_flags() {
     CHECK(opts->vision_mode == VisionMode::CpuStage);
     CHECK(opts->vision == true);
     CHECK(opts->prefix_cache == true);
+    CHECK(opts->trunk_overlay == "/tmp/test_overlay.ncto");
     CHECK(opts->spec == 4);
 
     // Adaptive MTP hit-rate gate invariants (never slower than plain on low hit rates)

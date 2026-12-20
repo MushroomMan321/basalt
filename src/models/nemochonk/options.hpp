@@ -21,6 +21,7 @@ struct NemoChonkOptions final : program::CommonOptions {
     bool pack_bf16_linears_mxfp8 = true;
     VisionMode vision_mode = VisionMode::CpuStage;
     bool prefix_cache = true;
+    std::string trunk_overlay;
 };
 
 }  // namespace basalt::models::nemochonk

@@ -7,8 +7,10 @@
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
+#include "models/nemochonk/kernels/exl3_linear.hpp"
 #include "models/nemochonk/kernels/mxfp8_linear.hpp"
 #include "models/nemochonk/kernels/nemochonk_ops.hpp"
+#include "models/nemochonk/overlay.hpp"
 #include "models/nemochonk/session.hpp"
 
 #include <cuda_bf16.h>
@@ -407,6 +409,266 @@ model::Result NemoChonkModel::plan(const model::LoadRequest& req, core::LoadPlan
     return {};
 }
 
+bool NemoChonkModel::apply_trunk_overlay(std::string& err) {
+    if (cfg_.trunk_overlay.empty()) return true;
+    if (tp_size() > 1) {
+        err = "nemochonk: --trunk-overlay is currently supported for single-GPU (tp=1) only";
+        return false;
+    }
+
+    TrunkOverlay ov;
+    if (!open_trunk_overlay(cfg_.trunk_overlay, ov, err)) {
+        err = "nemochonk: " + err;
+        return false;
+    }
+    const int ov_fd = platform::open_fd_utf8(cfg_.trunk_overlay);
+    if (ov_fd < 0) {
+        err = "nemochonk: cannot open trunk overlay '" + cfg_.trunk_overlay + "'";
+        return false;
+    }
+    struct FdGuard {
+        int fd;
+        ~FdGuard() {
+            if (fd >= 0) platform::close_fd(fd);
+        }
+    } guard{ov_fd};
+
+    uint64_t max_k2_8_trellis = 0;
+    for (const auto& t : ov.tensors) {
+        if (t.k2 == 8 && t.trellis_bytes > max_k2_8_trellis) max_k2_8_trellis = t.trellis_bytes;
+    }
+    void* repack_tmp = nullptr;
+    if (max_k2_8_trellis > 0 && cudaMalloc(&repack_tmp, max_k2_8_trellis) != cudaSuccess) {
+        err = "nemochonk: out of VRAM allocating EXL3 repack scratch";
+        return false;
+    }
+    struct CudaPtrGuard {
+        void* ptr;
+        ~CudaPtrGuard() {
+            if (ptr) cudaFree(ptr);
+        }
+    } repack_guard{repack_tmp};
+
+    auto upload_exl3 = [&](const OverlayTensor& t, void*& dev_ptr_out, uint64_t& bytes_out) -> bool {
+        std::vector<uint8_t> host_buf;
+        if (!read_overlay_tensor_host(ov_fd, t, host_buf, err)) {
+            err = "nemochonk: " + err;
+            return false;
+        }
+        const Exl3DevLayout L = exl3_dev_layout(t.k2, t.n_in, t.n_out);
+        void* ptr = nullptr;
+        if (cudaMalloc(&ptr, L.total_bytes) != cudaSuccess) {
+            err = "nemochonk: out of VRAM allocating overlay tensor " + t.name;
+            return false;
+        }
+        if (cudaMemcpy(ptr, host_buf.data(), static_cast<size_t>(L.total_bytes), cudaMemcpyHostToDevice) != cudaSuccess) {
+            cudaFree(ptr);
+            err = "nemochonk: H2D failed for overlay tensor " + t.name;
+            return false;
+        }
+        if (t.k2 == 8) {
+            launch_exl3_k2_8_repack_v8(
+                static_cast<const uint32_t*>(ptr),
+                static_cast<uint32_t*>(repack_tmp),
+                static_cast<int>(t.n_out), static_cast<int>(t.n_in), nullptr);
+            cudaMemcpy(ptr, repack_tmp, static_cast<size_t>(L.trellis_bytes), cudaMemcpyDeviceToDevice);
+        }
+        dev_ptr_out = ptr;
+        bytes_out = L.total_bytes;
+        return true;
+    };
+
+    auto ends_with = [](const std::string& s, const char* suf) -> bool {
+        const size_t n = std::strlen(suf);
+        return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
+    };
+
+    int applied = 0;
+    uint64_t overlay_dev_bytes = 0;
+    int head_k2 = 0;
+
+    for (const auto& t : ov.tensors) {
+        if (t.name.rfind("mtp.", 0) == 0 && cfg_.mtp_depth <= 0) continue;
+
+        if (ends_with(t.name, ".gdp_qkvz.weight")) {
+            const std::string pfx = t.name.substr(0, t.name.size() - std::strlen("gdp_qkvz.weight"));
+            static const char* kQkvz[4] = {"gdp_q.weight", "gdp_k.weight", "gdp_v.weight", "gdp_gate.weight"};
+            uint64_t sum_rows = 0;
+            for (const char* suf : kQkvz) {
+                const DevTensor* p = tensor(pfx + suf);
+                if (!p || !p->ptr || p->shape.size() < 2 || p->shape[0] != t.n_in) {
+                    err = "nemochonk: overlay " + t.name + " mismatches base tensor " + pfx + suf;
+                    return false;
+                }
+                sum_rows += p->shape[1];
+            }
+            if (sum_rows != t.n_out) {
+                err = "nemochonk: overlay " + t.name + " row count mismatch";
+                return false;
+            }
+            const DevTensor* w_dec = tensor(pfx + "gdp_decay.weight");
+            const DevTensor* w_beta = tensor(pfx + "gdp_beta.weight");
+            if (!w_dec || !w_beta || !w_dec->ptr || !w_beta->ptr || w_dec->type != 30 || w_beta->type != 30) {
+                err = "nemochonk: missing BF16 gdp_decay/gdp_beta for overlay " + t.name;
+                return false;
+            }
+            const uint64_t db_rows = w_dec->shape[1] + w_beta->shape[1];
+            const uint64_t db_bf16_bytes = w_dec->bytes + w_beta->bytes;
+            void* db_bf16 = nullptr;
+            if (cudaMalloc(&db_bf16, db_bf16_bytes) != cudaSuccess) {
+                err = "nemochonk: out of VRAM allocating " + pfx + "gdp_db.weight";
+                return false;
+            }
+            cudaMemcpy(db_bf16, w_dec->ptr, w_dec->bytes, cudaMemcpyDeviceToDevice);
+            cudaMemcpy(static_cast<uint8_t*>(db_bf16) + w_dec->bytes, w_beta->ptr, w_beta->bytes, cudaMemcpyDeviceToDevice);
+
+            DevTensor db_dt;
+            db_dt.name = pfx + "gdp_db.weight";
+            db_dt.shape = {t.n_in, db_rows};
+            if (cfg_.pack_gdp_mxfp8 && (t.n_in % 128) == 0) {
+                const uint64_t mx8_bytes = db_rows * (t.n_in / 128) * 132ull;
+                void* mx8_ptr = nullptr;
+                if (cudaMalloc(&mx8_ptr, mx8_bytes) == cudaSuccess) {
+                    launch_bf16_to_mxfp8_planar_pack(
+                        static_cast<const __nv_bfloat16*>(db_bf16),
+                        static_cast<uint8_t*>(mx8_ptr),
+                        static_cast<int>(db_rows), static_cast<int>(t.n_in), nullptr);
+                    cudaDeviceSynchronize();
+                    cudaFree(db_bf16);
+                    db_dt.ptr = mx8_ptr;
+                    db_dt.type = 46;
+                    db_dt.bytes = mx8_bytes;
+                } else {
+                    db_dt.ptr = db_bf16;
+                    db_dt.type = 30;
+                    db_dt.bytes = db_bf16_bytes;
+                }
+            } else {
+                db_dt.ptr = db_bf16;
+                db_dt.type = 30;
+                db_dt.bytes = db_bf16_bytes;
+            }
+
+            void* exl3_ptr = nullptr;
+            uint64_t exl3_bytes = 0;
+            if (!upload_exl3(t, exl3_ptr, exl3_bytes)) {
+                cudaFree(db_dt.ptr);
+                return false;
+            }
+
+            for (const char* suf : {"gdp_q.weight", "gdp_k.weight", "gdp_v.weight", "gdp_gate.weight",
+                                    "gdp_decay.weight", "gdp_beta.weight"}) {
+                auto it = dev_.find(pfx + suf);
+                if (it != dev_.end()) {
+                    if (it->second.ptr) cudaFree(it->second.ptr);
+                    dev_.erase(it);
+                }
+            }
+            dev_.emplace(db_dt.name, std::move(db_dt));
+
+            DevTensor dt;
+            dt.name = t.name;
+            dt.ptr = exl3_ptr;
+            dt.type = t.type;
+            dt.bytes = exl3_bytes;
+            dt.shape = {t.n_in, t.n_out};
+            dev_.emplace(dt.name, std::move(dt));
+            overlay_dev_bytes += exl3_bytes;
+            ++applied;
+            continue;
+        }
+
+        if (ends_with(t.name, ".attn_qkv.weight")) {
+            const std::string pfx = t.name.substr(0, t.name.size() - std::strlen("attn_qkv.weight"));
+            const DevTensor* wq = tensor(pfx + "attn_q.weight");
+            const DevTensor* wk = tensor(pfx + "attn_k.weight");
+            const DevTensor* wv = tensor(pfx + "attn_v.weight");
+            if (!wq || !wk || !wv || wq->shape.size() < 2 || wk->shape.size() < 2 || wv->shape.size() < 2 ||
+                wq->shape[0] != t.n_in || (wq->shape[1] + wk->shape[1] + wv->shape[1]) != t.n_out) {
+                err = "nemochonk: overlay " + t.name + " mismatches base attn_q/k/v";
+                return false;
+            }
+            const uint64_t q_rows = wq->shape[1];
+            const uint64_t kv_rows = wk->shape[1] + wv->shape[1];
+            void* exl3_ptr = nullptr;
+            uint64_t exl3_bytes = 0;
+            if (!upload_exl3(t, exl3_ptr, exl3_bytes)) return false;
+
+            // For MTP DSA, also build the 128-aligned [k|v] slice so advance_mtp_kv skips Q projection.
+            if (pfx == "mtp.0." && (q_rows % 128) == 0 && (kv_rows % 128) == 0) {
+                const Exl3DevLayout L_full = exl3_dev_layout(t.k2, t.n_in, t.n_out);
+                const Exl3DevLayout L_kv = exl3_dev_layout(t.k2, t.n_in, kv_rows);
+                const uint64_t q_trellis_bytes = (q_rows * t.n_in * static_cast<uint64_t>(t.k2)) / 16ull;
+                void* kv_ptr = nullptr;
+                if (cudaMalloc(&kv_ptr, L_kv.total_bytes) == cudaSuccess) {
+                    cudaMemcpy(kv_ptr, static_cast<const uint8_t*>(exl3_ptr) + q_trellis_bytes,
+                               static_cast<size_t>(L_kv.trellis_bytes), cudaMemcpyDeviceToDevice);
+                    cudaMemcpy(static_cast<uint8_t*>(kv_ptr) + L_kv.suh_off,
+                               static_cast<const uint8_t*>(exl3_ptr) + L_full.suh_off,
+                               static_cast<size_t>(L_kv.suh_bytes), cudaMemcpyDeviceToDevice);
+                    cudaMemcpy(static_cast<uint8_t*>(kv_ptr) + L_kv.svh_off,
+                               static_cast<const uint8_t*>(exl3_ptr) + L_full.svh_off + q_rows * 2ull,
+                               static_cast<size_t>(L_kv.svh_bytes), cudaMemcpyDeviceToDevice);
+                    DevTensor kv_dt;
+                    kv_dt.name = pfx + "attn_kv.weight";
+                    kv_dt.ptr = kv_ptr;
+                    kv_dt.type = t.type;
+                    kv_dt.bytes = L_kv.total_bytes;
+                    kv_dt.shape = {t.n_in, kv_rows};
+                    dev_.emplace(kv_dt.name, std::move(kv_dt));
+                }
+            }
+
+            for (const char* suf : {"attn_q.weight", "attn_k.weight", "attn_v.weight"}) {
+                auto it = dev_.find(pfx + suf);
+                if (it != dev_.end()) {
+                    if (it->second.ptr) cudaFree(it->second.ptr);
+                    dev_.erase(it);
+                }
+            }
+            DevTensor dt;
+            dt.name = t.name;
+            dt.ptr = exl3_ptr;
+            dt.type = t.type;
+            dt.bytes = exl3_bytes;
+            dt.shape = {t.n_in, t.n_out};
+            dev_.emplace(dt.name, std::move(dt));
+            overlay_dev_bytes += exl3_bytes;
+            ++applied;
+            continue;
+        }
+
+        auto it = dev_.find(t.name);
+        if (it == dev_.end() || !it->second.ptr || it->second.shape.size() < 2 ||
+            it->second.shape[0] != t.n_in || it->second.shape[1] != t.n_out) {
+            err = "nemochonk: overlay tensor '" + t.name + "' does not match any base tensor";
+            return false;
+        }
+        void* exl3_ptr = nullptr;
+        uint64_t exl3_bytes = 0;
+        if (!upload_exl3(t, exl3_ptr, exl3_bytes)) return false;
+        cudaFree(it->second.ptr);
+        it->second.ptr = exl3_ptr;
+        it->second.type = t.type;
+        it->second.bytes = exl3_bytes;
+        if (t.name == "output.weight") head_k2 = t.k2;
+        overlay_dev_bytes += exl3_bytes;
+        ++applied;
+    }
+
+    cudaDeviceSynchronize();
+    has_trunk_overlay_ = (applied > 0);
+    if (head_k2 > 0) {
+        basalt::log::info("nemochonk", "loaded calibrated EXL3 trunk overlay (%d tensors, %.2f GB, lm_head=%.1f bpw) from %s",
+                          applied, static_cast<double>(overlay_dev_bytes) / 1e9,
+                          static_cast<double>(head_k2) * 0.5, cfg_.trunk_overlay.c_str());
+    } else {
+        basalt::log::info("nemochonk", "loaded calibrated EXL3 trunk overlay (%d tensors, %.2f GB, lm_head=MXFP8) from %s",
+                          applied, static_cast<double>(overlay_dev_bytes) / 1e9, cfg_.trunk_overlay.c_str());
+    }
+    return true;
+}
+
 bool NemoChonkModel::fuse_gdp_inputs(std::string& err) {
     static const char* kParts[6] = {
         "gdp_q.weight", "gdp_k.weight", "gdp_v.weight",
@@ -417,6 +679,7 @@ bool NemoChonkModel::fuse_gdp_inputs(std::string& err) {
     for (int b = 0; b < g.n_blocks; ++b) {
         if (g.blocks[static_cast<size_t>(b)].mixer != MixerKind::Gdp) continue;
         const std::string pfx = "blk." + std::to_string(b) + ".";
+        if (tensor(pfx + "gdp_qkvz.weight") != nullptr) continue;
         uint64_t total_bytes = 0;
         uint64_t total_rows = 0;
         const DevTensor* parts[6] = {};
@@ -483,10 +746,14 @@ bool NemoChonkModel::fuse_gdp_inputs(std::string& err) {
 }
 
 bool NemoChonkModel::repack_mxfp8_planar(std::string& err) {
+    auto already_planar = [](const std::string& name) -> bool {
+        return (name.size() >= 13 && name.compare(name.size() - 13, 13, "gdp_in.weight") == 0) ||
+               (name.size() >= 13 && name.compare(name.size() - 13, 13, "gdp_db.weight") == 0);
+    };
     uint64_t max_bytes = 0;
     for (const auto& [name, dt] : dev_) {
         if (dt.type != 46 || !dt.ptr || dt.shape.size() < 2) continue;
-        if (name.size() >= 13 && name.compare(name.size() - 13, 13, "gdp_in.weight") == 0) continue;
+        if (already_planar(name)) continue;
         if (dt.bytes > max_bytes) max_bytes = dt.bytes;
     }
     if (max_bytes == 0) return true;
@@ -499,7 +766,7 @@ bool NemoChonkModel::repack_mxfp8_planar(std::string& err) {
     int count = 0;
     for (auto& [name, dt] : dev_) {
         if (dt.type != 46 || !dt.ptr || dt.shape.size() < 2) continue;
-        if (name.size() >= 13 && name.compare(name.size() - 13, 13, "gdp_in.weight") == 0) continue;
+        if (already_planar(name)) continue;
         const int K = static_cast<int>(dt.shape[0]);
         const int N = static_cast<int>(dt.shape[1]);
         const uint64_t expect = static_cast<uint64_t>(N) * static_cast<uint64_t>(K / 128) * 132ull;
@@ -791,6 +1058,9 @@ model::Result NemoChonkModel::attach(const model::LoadRequest& req,
         }
     }
     if (!build_draft_q80_screen(err)) {
+        return {model::Status::Error, err};
+    }
+    if (!apply_trunk_overlay(err)) {
         return {model::Status::Error, err};
     }
     if (!fuse_gdp_inputs(err)) {

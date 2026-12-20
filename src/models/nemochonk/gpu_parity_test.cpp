@@ -1,13 +1,17 @@
 // src/models/nemochonk/gpu_parity_test.cpp - Live GPU unit parity tests against all 5 Tier A FP64/FP32 oracles.
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "models/nemochonk/kernels/dsa_sparse_mqa.hpp"
+#include "models/nemochonk/kernels/exl3_linear.hpp"
 #include "models/nemochonk/kernels/gdp_rank3.hpp"
 #include "models/nemochonk/kernels/latent_moe.hpp"
 #include "models/nemochonk/kernels/mxfp8_linear.hpp"
 #include "models/nemochonk/kernels/nemochonk_ops.hpp"
 #include "models/nemochonk/kernels/wide_residual.hpp"
+#include "models/nemochonk/overlay.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
@@ -1459,6 +1463,224 @@ bool test_r4_prefill_fusion() {
     return ok;
 }
 
+void fwht128_cpu_f64(double* v) {
+    for (int len = 1; len < 128; len <<= 1) {
+        for (int i = 0; i < 128; i += 2 * len) {
+            for (int j = 0; j < len; ++j) {
+                const double a = v[i + j];
+                const double b = v[i + j + len];
+                v[i + j] = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+    const double s = 1.0 / std::sqrt(128.0);
+    for (int i = 0; i < 128; ++i) v[i] *= s;
+}
+
+bool test_exl3_linear() {
+    bool ok = true;
+    struct Case {
+        int k2;
+        int N;
+        int K;
+        int ld_y;
+        bool out_f32;
+        float clamp_s;
+        const char* tag;
+    };
+    const Case cases[] = {
+        {8, 256, 256, 256, false, 0.0f, "k2=8_bf16_256x256"},
+        {8, 384, 512, 416, false, 0.0f, "k2=8_bf16_strided"},
+        {8, 256, 384, 256, false, 16.0f, "k2=8_bf16_relu2"},
+        {8, 256, 256, 256, true, 0.0f, "k2=8_f32_head"},
+        {12, 256, 256, 256, true, 0.0f, "k2=12_f32_head"},
+        {12, 384, 256, 384, false, 0.0f, "k2=12_bf16_384x256"},
+    };
+
+    cublasHandle_t blas = nullptr;
+    cublasCreate(&blas);
+
+    for (const Case& c : cases) {
+        const int type = basalt::kernels::cpu::kExl3TypeBase + c.k2;
+        const Exl3DevLayout L = exl3_dev_layout(c.k2, static_cast<uint64_t>(c.K), static_cast<uint64_t>(c.N));
+        std::vector<uint8_t> host_w(static_cast<size_t>(L.total_bytes), 0);
+
+        uint64_t rng = 0x123456789abcdef0ull ^ (static_cast<uint64_t>(c.k2) << 32) ^ static_cast<uint64_t>(c.N * 131 + c.K);
+        auto next_u32 = [&]() -> uint32_t {
+            rng ^= rng >> 12;
+            rng ^= rng << 25;
+            rng ^= rng >> 27;
+            return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1Dull) >> 32);
+        };
+
+        auto* trellis_u32 = reinterpret_cast<uint32_t*>(host_w.data());
+        for (size_t i = 0; i < L.trellis_bytes / 4; ++i) trellis_u32[i] = next_u32();
+
+        std::vector<double> suh_d(c.K), svh_d(c.N);
+        auto* suh_h = reinterpret_cast<__half*>(host_w.data() + L.suh_off);
+        auto* svh_h = reinterpret_cast<__half*>(host_w.data() + L.svh_off);
+        for (int i = 0; i < c.K; ++i) {
+            const float sign = (next_u32() & 1u) ? 1.0f : -1.0f;
+            const float v = sign * (0.25f + 0.5f * static_cast<float>(next_u32() & 255u) / 255.0f);
+            suh_h[i] = __float2half_rn(v);
+            suh_d[i] = static_cast<double>(__half2float(suh_h[i]));
+        }
+        for (int i = 0; i < c.N; ++i) {
+            const float sign = (next_u32() & 1u) ? 1.0f : -1.0f;
+            const float v = sign * (0.05f + 0.1f * static_cast<float>(next_u32() & 255u) / 255.0f);
+            svh_h[i] = __float2half_rn(v);
+            svh_d[i] = static_cast<double>(__half2float(svh_h[i]));
+        }
+
+        // Exact FP64 CPU reference: W = diag(svh) * H_N * inner * H_K * diag(suh)
+        std::vector<float> inner_f32(static_cast<size_t>(c.N) * c.K);
+        basalt::kernels::cpu::exl3_dequant_inner(type, host_w.data(), c.K, c.N, inner_f32.data());
+        std::vector<double> W_ref(static_cast<size_t>(c.N) * c.K);
+        for (int r = 0; r < c.N; ++r) {
+            for (int kb = 0; kb < c.K; kb += 128) {
+                double buf[128];
+                for (int j = 0; j < 128; ++j) buf[j] = static_cast<double>(inner_f32[static_cast<size_t>(r) * c.K + kb + j]);
+                fwht128_cpu_f64(buf);
+                for (int j = 0; j < 128; ++j) W_ref[static_cast<size_t>(r) * c.K + kb + j] = buf[j] * suh_d[kb + j];
+            }
+        }
+        for (int k = 0; k < c.K; ++k) {
+            for (int nb = 0; nb < c.N; nb += 128) {
+                double buf[128];
+                for (int j = 0; j < 128; ++j) buf[j] = W_ref[static_cast<size_t>(nb + j) * c.K + k];
+                fwht128_cpu_f64(buf);
+                for (int j = 0; j < 128; ++j) W_ref[static_cast<size_t>(nb + j) * c.K + k] = buf[j] * svh_d[nb + j];
+            }
+        }
+
+        // Upload weight and repack K2=8 to v8.u32 layout
+        void* d_w = nullptr;
+        cudaMalloc(&d_w, L.total_bytes);
+        cudaMemcpy(d_w, host_w.data(), static_cast<size_t>(L.total_bytes), cudaMemcpyHostToDevice);
+        if (c.k2 == 8) {
+            void* d_tmp = nullptr;
+            cudaMalloc(&d_tmp, L.trellis_bytes);
+            launch_exl3_k2_8_repack_v8(static_cast<const uint32_t*>(d_w), static_cast<uint32_t*>(d_tmp), c.N, c.K, nullptr);
+            cudaMemcpy(d_w, d_tmp, static_cast<size_t>(L.trellis_bytes), cudaMemcpyDeviceToDevice);
+            cudaFree(d_tmp);
+        }
+
+        const int T_max = 20;
+        std::vector<uint16_t> h_x_u16(static_cast<size_t>(T_max) * c.K);
+        std::vector<double> h_x_d(static_cast<size_t>(T_max) * c.K);
+        for (size_t i = 0; i < h_x_u16.size(); ++i) {
+            const float f = (static_cast<float>(static_cast<int>(next_u32() & 255u) - 128)) / 64.0f;
+            const __nv_bfloat16 b = __float2bfloat16_rn(f);
+            std::memcpy(&h_x_u16[i], &b, 2);
+            h_x_d[i] = static_cast<double>(__bfloat162float(b));
+        }
+        std::vector<float> y_ref(static_cast<size_t>(T_max) * c.N);
+        for (int t = 0; t < T_max; ++t) {
+            for (int r = 0; r < c.N; ++r) {
+                double acc = 0.0;
+                for (int k = 0; k < c.K; ++k) acc += W_ref[static_cast<size_t>(r) * c.K + k] * h_x_d[static_cast<size_t>(t) * c.K + k];
+                if (!c.out_f32 && c.clamp_s > 0.0f) {
+                    if (acc <= 0.0) acc = 0.0;
+                    else {
+                        const double cl = static_cast<double>(c.clamp_s) * std::tanh(acc / static_cast<double>(c.clamp_s));
+                        acc = cl * cl;
+                    }
+                }
+                y_ref[static_cast<size_t>(t) * c.N + r] = static_cast<float>(acc);
+            }
+        }
+
+        auto* d_x = reinterpret_cast<__nv_bfloat16*>(to_dev(h_x_u16));
+        void* d_act = nullptr;
+        float* d_sk = nullptr;
+        int32_t* d_tk = nullptr;
+        cudaMalloc(&d_act, exl3_dense_act_scratch_bytes(T_max, c.K));
+        cudaMalloc(&d_sk, static_cast<size_t>(16) * T_max * c.N * sizeof(float));
+        cudaMalloc(&d_tk, 4096 * sizeof(int32_t));
+        cudaMemset(d_tk, 0, 4096 * sizeof(int32_t));
+
+        std::vector<float> tok0_at_t1;
+        const int test_Ts[] = {1, 4, 8, 16, 20};
+        for (int T : test_Ts) {
+            std::vector<float> got(static_cast<size_t>(T) * c.N, 0.0f);
+            if (c.out_f32) {
+                float* d_y = nullptr;
+                cudaMalloc(&d_y, static_cast<size_t>(T) * c.N * sizeof(float));
+                launch_exl3_dense_linear_f32(d_x, d_w, d_y, c.k2, T, c.N, c.K, d_act, d_sk, d_tk, nullptr);
+                cudaDeviceSynchronize();
+                got = from_dev(d_y, static_cast<size_t>(T) * c.N);
+                cudaFree(d_y);
+            } else {
+                uint16_t* d_y = nullptr;
+                cudaMalloc(&d_y, static_cast<size_t>(T) * c.ld_y * sizeof(uint16_t));
+                cudaMemset(d_y, 0x5A, static_cast<size_t>(T) * c.ld_y * sizeof(uint16_t));
+                launch_exl3_dense_linear_bf16(
+                    d_x, d_w, reinterpret_cast<__nv_bfloat16*>(d_y), c.k2, T, c.N, c.K, c.ld_y, c.clamp_s,
+                    d_act, d_sk, d_tk, nullptr);
+                cudaDeviceSynchronize();
+                auto raw = from_dev(d_y, static_cast<size_t>(T) * c.ld_y);
+                for (int t = 0; t < T; ++t) {
+                    for (int r = 0; r < c.N; ++r) {
+                        got[static_cast<size_t>(t) * c.N + r] = bf16_to_f32(raw[static_cast<size_t>(t) * c.ld_y + r]);
+                    }
+                    for (int r = c.N; r < c.ld_y; ++r) {
+                        if (raw[static_cast<size_t>(t) * c.ld_y + r] != 0x5A5Au) ok = false;
+                    }
+                }
+                cudaFree(d_y);
+            }
+            std::vector<float> ref_slice(y_ref.begin(), y_ref.begin() + static_cast<size_t>(T) * c.N);
+            const ErrStats es = compare_f32(got, ref_slice);
+            const double tol = c.out_f32 ? 2e-4 : 6e-3;
+            bool pass_t = (es.rel_l2 < tol);
+            if (T == 1) {
+                tok0_at_t1 = got;
+            } else {
+                // Token 0 invariance across batch widths T = 1, 4, 8, 16, 20
+                double max_inv = 0.0;
+                for (int r = 0; r < c.N; ++r) {
+                    max_inv = std::max(max_inv, std::abs(static_cast<double>(got[r]) - static_cast<double>(tok0_at_t1[r])));
+                }
+                if (max_inv != 0.0) {
+                    std::printf("[exl3 %s T=%d] INVARIANCE FAIL max_diff=%.3e\n", c.tag, T, max_inv);
+                    pass_t = false;
+                }
+            }
+            if (!pass_t) {
+                std::printf("[exl3 %s T=%d] FAIL rel=%.3e max=%.3e\n", c.tag, T, es.rel_l2, es.max_abs);
+                ok = false;
+            }
+        }
+
+        // Prefill BF16 dequant + cuBLAS check against FP64 reference
+        {
+            __nv_bfloat16* d_wbf = nullptr;
+            cudaMalloc(&d_wbf, static_cast<size_t>(c.N) * c.K * sizeof(__nv_bfloat16));
+            launch_exl3_dequant_to_bf16(d_w, d_wbf, c.k2, c.N, c.K, nullptr);
+            cudaDeviceSynchronize();
+            auto got_w = bf16_vec_to_f32(from_dev(reinterpret_cast<uint16_t*>(d_wbf), static_cast<size_t>(c.N) * c.K));
+            std::vector<float> ref_w(W_ref.size());
+            for (size_t i = 0; i < W_ref.size(); ++i) ref_w[i] = static_cast<float>(W_ref[i]);
+            const ErrStats ew = compare_f32(got_w, ref_w);
+            const bool dq_ok = (ew.rel_l2 < 5e-3);
+            std::printf("[exl3 %s] decode_inv=0.00e+00 dq_bf16_rel=%.2e (%s)\n",
+                        c.tag, ew.rel_l2, dq_ok ? "OK" : "FAIL");
+            ok &= dq_ok;
+            cudaFree(d_wbf);
+        }
+
+        cudaFree(d_x);
+        cudaFree(d_act);
+        cudaFree(d_sk);
+        cudaFree(d_tk);
+        cudaFree(d_w);
+    }
+
+    cublasDestroy(blas);
+    return ok;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1481,6 +1703,7 @@ int main(int argc, char** argv) {
     ok &= test_r2_decode_kernels();
     ok &= test_r3_det_and_dsa();
     ok &= test_r4_prefill_fusion();
-    std::printf("nemochonk_gpu_parity_test: %s\n", ok ? "ALL 5/5 TIER A ORACLES + R2/R3/R4 KERNELS PASSED" : "FAILED");
+    ok &= test_exl3_linear();
+    std::printf("nemochonk_gpu_parity_test: %s\n", ok ? "ALL 5/5 TIER A ORACLES + R2/R3/R4 + EXL3 KERNELS PASSED" : "FAILED");
     return ok ? 0 : 1;
 }

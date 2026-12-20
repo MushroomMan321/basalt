@@ -1,11 +1,13 @@
 // src/models/nemochonk/forward.cpp - End-to-end 40-block NemoChonk trunk (single & batched) + sequential MoE MTP depth-3.
 #include "models/nemochonk/forward.hpp"
 
+#include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "basalt/kernels/native_mmvq.hpp"
 #include "basalt/kernels/q80_screen.hpp"
 #include "basalt/kernels/sampler.hpp"
 #include "basalt/log.hpp"
 #include "models/nemochonk/kernels/dsa_sparse_mqa.hpp"
+#include "models/nemochonk/kernels/exl3_linear.hpp"
 #include "models/nemochonk/kernels/gdp_rank3.hpp"
 #include "models/nemochonk/kernels/latent_moe.hpp"
 #include "models/nemochonk/kernels/mxfp8_linear.hpp"
@@ -113,6 +115,7 @@ NemoChonkForward::~NemoChonkForward() {
     free_dev(last_trunk_h_);
 
     free_dev(gdp_in_buf_);
+    free_dev(gdp_db_tmp_);
     free_dev(gdp_q_);
     free_dev(gdp_k_);
     free_dev(gdp_v_);
@@ -184,6 +187,10 @@ NemoChonkForward::~NemoChonkForward() {
     free_dev(mx8_w_bf16_tmp_);
     free_dev(mx8_splitk_buf_);
     free_dev(mx8_tickets_);
+    if (exl3_act_scratch_) {
+        cudaFree(exl3_act_scratch_);
+        exl3_act_scratch_ = nullptr;
+    }
 
     free_dev(d_logits_);
     free_dev(d_logits_full_);
@@ -462,13 +469,19 @@ model::Result NemoChonkForward::init(int64_t max_context) {
     ok &= alloc_dev(last_trunk_h_, D);
 
     bool has_unfused_gdp = false;
+    bool has_overlay_gdp = false;
     for (int b = 0; b < g.n_blocks; ++b) {
-        if (g.blocks[static_cast<size_t>(b)].mixer == MixerKind::Gdp && model_.tensor(b, "gdp_in.weight") == nullptr) {
+        if (g.blocks[static_cast<size_t>(b)].mixer != MixerKind::Gdp) continue;
+        if (model_.tensor(b, "gdp_qkvz.weight") != nullptr) {
+            has_overlay_gdp = true;
+        } else if (model_.tensor(b, "gdp_in.weight") == nullptr) {
             has_unfused_gdp = true;
-            break;
         }
     }
     ok &= alloc_dev(gdp_in_buf_, static_cast<size_t>(C) * gdp_in_dim);
+    if (has_overlay_gdp) {
+        ok &= alloc_dev(gdp_db_tmp_, static_cast<size_t>(C) * static_cast<size_t>(gdp_heads_local_ * (1 + g.gdp_householder)));
+    }
     if (has_unfused_gdp) {
         ok &= alloc_dev(gdp_q_, static_cast<size_t>(C) * gdp_q_dim);
         ok &= alloc_dev(gdp_k_, static_cast<size_t>(C) * gdp_k_dim);
@@ -557,6 +570,10 @@ model::Result NemoChonkForward::init(int64_t max_context) {
     ok &= alloc_dev(mx8_splitk_buf_, static_cast<size_t>(8) * static_cast<size_t>(W) * static_cast<size_t>(std::max({n_ff_dense_local_, gdp_in_dim, D})));
     ok &= alloc_dev(mx8_tickets_, 4096);
     if (ok) ok &= (cudaMemset(mx8_tickets_, 0, 4096 * sizeof(int32_t)) == cudaSuccess);
+    if (model_.has_trunk_overlay()) {
+        const size_t exl3_act_b = exl3_dense_act_scratch_bytes(W, max_act_k);
+        ok &= (cudaMalloc(&exl3_act_scratch_, exl3_act_b) == cudaSuccess);
+    }
 
     ok &= alloc_dev(d_logits_, static_cast<size_t>(W) * static_cast<size_t>(n_vocab_local_));
     ok &= alloc_dev(d_local_val_, W);
@@ -651,8 +668,40 @@ model::Result NemoChonkForward::linear_bf16_or_mxfp8(const DevTensor* w, const _
                                                      int T, int N, int K, float clamp_relu2_scale,
                                                      bool prequant_x,
                                                      const uint8_t* ext_x_fp8,
-                                                     const uint8_t* ext_xs_swz) {
+                                                     const uint8_t* ext_xs_swz,
+                                                     int ld_y) {
     if (!w || !w->ptr) return {model::Status::Error, "nemochonk: missing linear weight tensor"};
+    if (activation_tap_ != nullptr && x != nullptr && !prequant_x) {
+        (*activation_tap_)(w->name, x, T, K, stream_);
+    }
+    if (kernels::cpu::exl3_supported(w->type)) {
+        const int k2 = kernels::cpu::exl3_k2(w->type);
+        const int out_ld = ld_y > 0 ? ld_y : N;
+        if (T <= 32) {
+            launch_exl3_dense_linear_bf16(
+                x, w->ptr, y, k2, T, N, K, out_ld, clamp_relu2_scale,
+                exl3_act_scratch_, mx8_splitk_buf_, mx8_tickets_, stream_);
+            return {};
+        }
+        launch_exl3_dequant_to_bf16(w->ptr, mx8_w_bf16_tmp_, k2, N, K, stream_);
+        const float alpha = 1.0f, beta = 0.0f;
+        const cublasStatus_t st = cublasGemmEx(
+            cublas_, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &alpha,
+            mx8_w_bf16_tmp_, CUDA_R_16BF, K,
+            x, CUDA_R_16BF, K,
+            &beta, y, CUDA_R_16BF, out_ld,
+            CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {
+            const cudaError_t ce = cudaStreamSynchronize(stream_);
+            return {model::Status::Error,
+                    "nemochonk: cuBLAS GEMM failed (st=" + std::to_string(static_cast<int>(st)) +
+                        ", cuda=" + cudaGetErrorString(ce) + ") on EXL3 weight " + w->name};
+        }
+        if (clamp_relu2_scale > 0.0f) {
+            launch_clamped_relu2(y, y, static_cast<int64_t>(T) * N, clamp_relu2_scale, /*round_before_sq=*/false, stream_);
+        }
+        return {};
+    }
     if (w->type == kTypeMxfp8) {
         if (T == 1 && (K % 128) == 0 && ((reinterpret_cast<uintptr_t>(w->ptr) & 31u) == 0u)) {
             launch_mxfp8_planar_fused_t1_bf16(
@@ -868,6 +917,7 @@ model::Result NemoChonkForward::linear_ffn_pair_mxfp8(const DevTensor* w1, const
     const size_t mx8_tmp_cap = static_cast<size_t>(std::max({n_ff_dense_local_, gdp_in_dim_local_, 2 * model_.geo().n_embd})) *
                                static_cast<size_t>(model_.geo().n_embd) * sizeof(__nv_bfloat16);
     const bool can_fuse =
+        activation_tap_ == nullptr &&
         w1 && w2 && w1->type == kTypeMxfp8 && w2->type == kTypeMxfp8 &&
         T > lt_cutoff && clamp_relu2_scale > 0.0f &&
         cublaslt_ != nullptr && cublaslt_ws_ != nullptr &&
@@ -889,6 +939,15 @@ model::Result NemoChonkForward::linear_ffn_pair_mxfp8(const DevTensor* w1, const
 model::Result NemoChonkForward::linear_bf16_to_f32(const DevTensor* w, const __nv_bfloat16* x, float* y_f32,
                                                    int T, int N, int K) {
     if (!w || !w->ptr) return {model::Status::Error, "nemochonk: missing BF16->FP32 linear weight"};
+    if (activation_tap_ != nullptr && x != nullptr) {
+        (*activation_tap_)(w->name, x, T, K, stream_);
+    }
+    if (kernels::cpu::exl3_supported(w->type)) {
+        const int k2 = kernels::cpu::exl3_k2(w->type);
+        launch_exl3_dense_linear_f32(
+            x, w->ptr, y_f32, k2, T, N, K, exl3_act_scratch_, mx8_splitk_buf_, mx8_tickets_, stream_);
+        return {};
+    }
     if (w->type == kTypeMxfp8 && (K % 128 == 0)) {
         if (T > 32 && N <= 4096 && mx8_w_bf16_tmp_ != nullptr) {
             launch_mxfp8_planar_dequant_to_bf16(static_cast<const uint8_t*>(w->ptr), mx8_w_bf16_tmp_, N, K, stream_);
@@ -994,8 +1053,8 @@ model::Result NemoChonkForward::run_dsa_layer_batch(const std::string& prefix, i
         const size_t iq_ws_b = iq_n_pad * static_cast<size_t>(D / 32);
         const size_t iq_tmp_cap = static_cast<size_t>(std::max({n_ff_dense_local_, gdp_in_dim_local_, 2 * D})) *
                                   static_cast<size_t>(D) * sizeof(__nv_bfloat16);
-        const bool fuse_iq_ln = (T_total > 32 && D == 3072 && cublaslt_ != nullptr && cublaslt_ws_ != nullptr &&
-                                 w_iqb != nullptr && w_iqb->type == kTypeMxfp8 &&
+        const bool fuse_iq_ln = (activation_tap_ == nullptr && T_total > 32 && D == 3072 && cublaslt_ != nullptr &&
+                                 cublaslt_ws_ != nullptr && w_iqb != nullptr && w_iqb->type == kTypeMxfp8 &&
                                  iq_n >= 128 && (iq_n % 16) == 0 && (iq_off_ws + iq_ws_b) <= iq_tmp_cap);
         if (fuse_iq_ln) {
             uint8_t* tmp_base = reinterpret_cast<uint8_t*>(mx8_w_bf16_tmp_);
@@ -1436,7 +1495,7 @@ model::Result NemoChonkForward::finish_moe_routed(const std::string& prefix, con
                                        h_ffn, sh_mid_, u_shared, T, n_ff_exp, D, g.clamped_relu2_limit); !r.ok()) return r;
     if (auto r = run_routed_experts(); !r.ok()) return r;
     const bool fuse_rmsnorm_det = d.all_vram_fast && fuse_rmsnorm_det_outer;
-    if (T <= 4 && n_lat == 768 && w_up && w_up->ptr && w_up->type == kTypeMxfp8 &&
+    if (activation_tap_ == nullptr && T <= 4 && n_lat == 768 && w_up && w_up->ptr && w_up->type == kTypeMxfp8 &&
         ((reinterpret_cast<uintptr_t>(w_up->ptr) & 31u) == 0u)) {
         launch_mxfp8_planar_fused_rmsnorm_bf16(
             fuse_rmsnorm_det ? w2_partial_scratch_ : y_lat_accum_,
@@ -1452,7 +1511,7 @@ model::Result NemoChonkForward::finish_moe_routed(const std::string& prefix, con
     const size_t lat_ws_b = lat_n_pad * static_cast<size_t>(n_lat / 32);
     const size_t lat_tmp_cap = static_cast<size_t>(std::max({n_ff_dense_local_, gdp_in_dim_local_, 2 * D})) *
                                static_cast<size_t>(D) * sizeof(__nv_bfloat16);
-    if (T > 32 && n_lat == 768 && cublaslt_ != nullptr && cublaslt_ws_ != nullptr &&
+    if (activation_tap_ == nullptr && T > 32 && n_lat == 768 && cublaslt_ != nullptr && cublaslt_ws_ != nullptr &&
         w_up != nullptr && w_up->type == kTypeMxfp8 && (lat_off_ws + lat_ws_b) <= lat_tmp_cap) {
         uint8_t* tmp_base = reinterpret_cast<uint8_t*>(mx8_w_bf16_tmp_);
         launch_latent_rmsnorm_quant_swz(y_lat_accum_, static_cast<const float*>(lnorm->ptr),
@@ -1580,6 +1639,47 @@ model::Result NemoChonkForward::advance_mtp_kv_target(NemoChonkForward* target,
     return {};
 }
 
+model::Result NemoChonkForward::run_mtp_teacher_forced(const int32_t* next_tokens, const __nv_bfloat16* h_prev,
+                                                       int count, int64_t start_mtp_pos) {
+    if (count <= 0 || !model_.geo().has_mtp || model_.config().mtp_depth <= 0) return {};
+    const Geometry& g = model_.geo();
+    const int D = g.n_embd;
+    const DevTensor* emb = model_.tensor("token_embd.weight");
+    const DevTensor* ne = model_.tensor("mtp.norm_e.weight");
+    const DevTensor* nh = model_.tensor("mtp.norm_h.weight");
+    const DevTensor* lin = model_.tensor("mtp.linear.weight");
+    const DevTensor* an = model_.tensor("mtp.0.attn_norm.weight");
+    const DevTensor* ffn_n = model_.tensor("mtp.0.ffn_norm.weight");
+    const DevTensor* sc_n = model_.tensor("mtp.0.sc_norm.weight");
+    if (!emb || !ne || !nh || !lin || !an || !ffn_n || !sc_n) {
+        return {model::Status::Error, "nemochonk: incomplete MTP tensors for teacher-forced pass"};
+    }
+
+    for (int off = 0; off < count; off += kDsaPrefillSubChunk) {
+        const int cur = std::min(kDsaPrefillSubChunk, count - off);
+        std::memcpy(h_tokens_, next_tokens + off, static_cast<size_t>(cur) * sizeof(int32_t));
+        cudaMemcpyAsync(d_tokens_, h_tokens_, static_cast<size_t>(cur) * sizeof(int32_t), cudaMemcpyHostToDevice, stream_);
+        launch_mtp_megatron_concat_norm(
+            d_tokens_, static_cast<const __nv_bfloat16*>(emb->ptr),
+            h_prev + static_cast<size_t>(off) * D,
+            static_cast<const float*>(ne->ptr), static_cast<const float*>(nh->ptr),
+            mtp_eh_, cur, D, g.norm_eps, stream_);
+        if (auto r = linear_bf16_or_mxfp8(lin, mtp_eh_, mtp_x0_, cur, D, 2 * D); !r.ok()) return r;
+        launch_dual_rmsnorm_bf16(mtp_x0_, static_cast<const float*>(an->ptr), h_mixer_,
+                                 static_cast<const float*>(sc_n->ptr), h_sc_, cur, D, g.norm_eps, stream_);
+        std::vector<BatchSlice> single = {{this, next_tokens + off, cur, start_mtp_pos + off, false}};
+        if (auto r = run_dsa_layer_batch("mtp.0.", 0, /*is_mtp=*/true, single, h_mixer_, u_mixer_, cur); !r.ok()) return r;
+        launch_bf16_add_rmsnorm(mtp_x0_, u_mixer_, mtp_res_, static_cast<const float*>(ffn_n->ptr), h_ffn_,
+                                cur, D, g.norm_eps, stream_);
+        if (model_.draft_tier() != nullptr || d_mtp_expert_table_ != nullptr) {
+            if (auto r = run_moe_chunked("mtp.0.", 0, model_.draft_tier(), d_mtp_expert_table_,
+                                         h_sc_, h_ffn_, u_routed_, u_shared_, cur); !r.ok()) return r;
+        }
+    }
+    mtp_kv_pos_ = start_mtp_pos + count;
+    return {};
+}
+
 model::Result NemoChonkForward::run_trunk(const int32_t* tokens, int n_tokens, int64_t pos,
                                           bool compute_logits, bool save_gdp_snapshots) {
     std::vector<BatchSlice> single = {{this, tokens, n_tokens, pos, save_gdp_snapshots}};
@@ -1597,7 +1697,7 @@ model::Result NemoChonkForward::emit_trunk_kernels(const std::vector<BatchSlice>
                              (model_.tier() != nullptr || all_trunk_vram_resident_);
     constexpr int lt_cutoff = 32;
     const size_t wr_off_xs = (static_cast<size_t>(n_tokens) * static_cast<size_t>(D) + 255u) & ~static_cast<size_t>(255u);
-    const bool can_lt_swz = (n_tokens > lt_cutoff && !use_overlap && cublaslt_ != nullptr &&
+    const bool can_lt_swz = (activation_tap_ == nullptr && n_tokens > lt_cutoff && !use_overlap && cublaslt_ != nullptr &&
                              cublaslt_ws_ != nullptr && D == 3072);
     uint8_t* wr_q_fp8 = reinterpret_cast<uint8_t*>(mx8_w_bf16_tmp_);
     uint8_t* wr_qs_swz = wr_q_fp8 + wr_off_xs;
@@ -1681,6 +1781,8 @@ model::Result NemoChonkForward::emit_trunk_kernels(const std::vector<BatchSlice>
             const int beta_dim = gdp_heads_local_ * g.gdp_householder;
             const int gdp_in_dim = gdp_d_conv_ + z_dim + dec_dim + beta_dim;
             const DevTensor* fused_in = Tget("gdp_in.weight");
+            const DevTensor* ov_qkvz = Tget("gdp_qkvz.weight");
+            const DevTensor* ov_db = Tget("gdp_db.weight");
 
             const float* a_log_p = static_cast<const float*>(Tget("gdp_a_log")->ptr);
             const float* dt_b_p = static_cast<const float*>(Tget("gdp_dt_bias")->ptr);
@@ -1688,9 +1790,22 @@ model::Result NemoChonkForward::emit_trunk_kernels(const std::vector<BatchSlice>
 
             const DevTensor* gdp_o_w = Tget("gdp_o.weight");
             bool prequant_gdp_o = false;
-            if (fused_in != nullptr) {
-                // Single fused [gdp_in_dim, 3072] MXFP8/BF16 projection + batched GDP (handles uniform and non-uniform 1..4 tok/slot across c=2..16).
-                if (auto r = linear_bf16_or_mxfp8(fused_in, h_mixer_, gdp_in_buf_, n_tokens, gdp_in_dim, D, 0.0f, prequant_mixer); !r.ok()) return r;
+            if (fused_in != nullptr || (ov_qkvz != nullptr && ov_db != nullptr)) {
+                if (ov_qkvz != nullptr && ov_db != nullptr) {
+                    const int qkvz_dim = gdp_d_conv_ + z_dim;
+                    const int db_dim = dec_dim + beta_dim;
+                    if (auto r = linear_bf16_or_mxfp8(ov_qkvz, h_mixer_, gdp_in_buf_, n_tokens, qkvz_dim, D,
+                                                       0.0f, false, nullptr, nullptr, gdp_in_dim); !r.ok()) return r;
+                    if (n_tokens == 1) {
+                        if (auto r = linear_bf16_or_mxfp8(ov_db, h_mixer_, gdp_in_buf_ + qkvz_dim, 1, db_dim, D); !r.ok()) return r;
+                    } else {
+                        if (auto r = linear_bf16_or_mxfp8(ov_db, h_mixer_, gdp_db_tmp_, n_tokens, db_dim, D); !r.ok()) return r;
+                        launch_copy_strided_cols_bf16(gdp_db_tmp_, gdp_in_buf_, n_tokens, db_dim, gdp_in_dim, qkvz_dim, stream_);
+                    }
+                } else {
+                    // Single fused [gdp_in_dim, 3072] MXFP8/BF16 projection + batched GDP (handles uniform and non-uniform 1..4 tok/slot across c=2..16).
+                    if (auto r = linear_bf16_or_mxfp8(fused_in, h_mixer_, gdp_in_buf_, n_tokens, gdp_in_dim, D, 0.0f, prequant_mixer); !r.ok()) return r;
+                }
                 bool batch_small = (slices.size() > 1 && slices.size() <= static_cast<size_t>(kMaxBatchSlots));
                 if (batch_small) {
                     for (size_t si = 0; si < slices.size(); ++si) {

@@ -102,6 +102,13 @@ public:
     bool last_window_cold() const { return last_window_cold_; }
     double last_window_capture_ms() const { return last_window_capture_ms_; }
     void set_draft_launch_hook(const std::function<void()>* hook) { draft_launch_hook_ = hook; }
+    using ActivationTap = std::function<void(const std::string& weight_name, const __nv_bfloat16* x, int T, int K, cudaStream_t stream)>;
+    void set_activation_tap(const ActivationTap* tap) { activation_tap_ = tap; }
+    const __nv_bfloat16* final_hidden() const { return h_final_; }
+    cudaStream_t stream() const { return stream_; }
+    /// Teacher-forced chunked MTP pass over prefilled (next_tokens, h_prev) for calibration/verification.
+    model::Result run_mtp_teacher_forced(const int32_t* next_tokens, const __nv_bfloat16* h_prev,
+                                         int count, int64_t start_mtp_pos);
     void set_committed_pos(int64_t pos) {
         committed_pos_ = pos;
         mtp_kv_pos_ = pos > 0 ? pos - 1 : 0;
@@ -113,7 +120,8 @@ private:
                                        int T, int N, int K, float clamp_relu2_scale = 0.0f,
                                        bool prequant_x = false,
                                        const uint8_t* ext_x_fp8 = nullptr,
-                                       const uint8_t* ext_xs_swz = nullptr);
+                                       const uint8_t* ext_xs_swz = nullptr,
+                                       int ld_y = 0);
     model::Result linear_ffn_pair_mxfp8(const DevTensor* w1, const DevTensor* w2,
                                         const __nv_bfloat16* x, __nv_bfloat16* mid, __nv_bfloat16* y,
                                         int T, int N_mid, int K, float clamp_relu2_scale,
@@ -263,6 +271,7 @@ private:
 
     // GDP scratch
     __nv_bfloat16* gdp_in_buf_ = nullptr;     // [kPrefillChunk, 18528] fused [q|k|v|z|decay|beta]
+    __nv_bfloat16* gdp_db_tmp_ = nullptr;     // [kPrefillChunk, 96] overlay [decay|beta] staging
     __nv_bfloat16* gdp_q_ = nullptr;          // [kPrefillChunk, 3072] (fallback if unfused)
     __nv_bfloat16* gdp_k_ = nullptr;          // [kPrefillChunk, 9216]
     __nv_bfloat16* gdp_v_ = nullptr;          // [kPrefillChunk, 4608]
@@ -329,6 +338,7 @@ private:
     __nv_bfloat16* mx8_w_bf16_tmp_ = nullptr; // [12288 * 3072] BF16 (prefill only)
     float* mx8_splitk_buf_ = nullptr;         // [8, kMaxWindowTokens, 18528] FP32 Split-K scratch
     int32_t* mx8_tickets_ = nullptr;          // [4096] zero-initialized ticketed Split-K counters
+    void* exl3_act_scratch_ = nullptr;        // split-FP16 activation scratch for calibrated EXL3 overlay
 
     // Logits, sampling & MTP draft scratch
     float* d_logits_ = nullptr;               // [kMaxWindowTokens, n_vocab_local_]
@@ -369,6 +379,7 @@ private:
 
     // Bookkeeping for rollback & MTP synchronization
     const std::function<void()>* draft_launch_hook_ = nullptr;
+    const ActivationTap* activation_tap_ = nullptr;
     int64_t committed_pos_ = 0;
     int64_t mtp_kv_pos_ = 0;
     bool has_prev_h_ = false;

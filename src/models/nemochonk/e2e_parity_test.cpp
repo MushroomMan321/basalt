@@ -87,6 +87,7 @@ int main(int argc, char** argv) {
     std::string tp_backend = "auto";
     std::string pack_path = kPackPath;
     std::string tier_b_dir = kTierBDir;
+    std::string trunk_overlay_path;
     std::string save_logits_path;
     std::string ref_logits_path;
 
@@ -121,6 +122,8 @@ int main(int argc, char** argv) {
             pack_bf16_linears_mxfp8 = true;
         } else if (a == "--no-pack-bf16-linears-mxfp8") {
             pack_bf16_linears_mxfp8 = false;
+        } else if (a == "--trunk-overlay" && i + 1 < argc) {
+            trunk_overlay_path = argv[++i];
         } else if (a == "--save-logits" && i + 1 < argc) {
             save_logits_path = argv[++i];
         } else if (a == "--ref-logits" && i + 1 < argc) {
@@ -166,6 +169,7 @@ int main(int argc, char** argv) {
     opts->pack_gdp_mxfp8 = pack_gdp_mxfp8;
     opts->pack_output_mxfp8 = pack_output_mxfp8;
     opts->pack_bf16_linears_mxfp8 = pack_bf16_linears_mxfp8;
+    opts->trunk_overlay = trunk_overlay_path;
     ad->finish_flags(*opts_base);
 
     model::LoadRequest req;

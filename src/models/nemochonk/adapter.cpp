@@ -176,6 +176,10 @@ public:
             o->prefix_cache = false;
             return true;
         }
+        if (a == "--trunk-overlay") {
+            o->trunk_overlay = args.next("--trunk-overlay");
+            return true;
+        }
         return false;
     }
 
