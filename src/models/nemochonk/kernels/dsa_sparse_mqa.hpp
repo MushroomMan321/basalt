@@ -67,7 +67,8 @@ void launch_dsa_indexer_score(
     float* scores_out,
     int num_tokens,
     int max_seq_len,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool unify_t1 = false);
 
 inline constexpr int kDsaTopkMaxTokens = 8;
 inline constexpr size_t kDsaTopkScratchBytes =
@@ -91,7 +92,7 @@ inline constexpr int kDsaSplitRowFloats = 258;  // 256 acc + m_max + l_sum
 
 /// Sparse NoPE MQA attention (`16 Q heads / 1 KV head`, `head_dim = 256`, `scale = 1/16`)
 /// reading exclusively from gathered `topk_indices` in the 528B FP8 KV cache.
-/// When `split_scratch != nullptr` (sized `max(num_tokens * kDsaSplitK, 192) * 16 * kDsaSplitRowFloats` floats) and
+/// When `split_scratch != nullptr` (sized `max(num_tokens * kDsaSplitK, 512) * 16 * kDsaSplitRowFloats` floats) and
 /// `topk >= 256`, uses Q-head-shared Split-K FlashDecoding for `T <= 8` (reading each KV row once across all heads)
 /// and 8-way Split-K for larger decode windows.
 void launch_dsa_sparse_mqa_attn(

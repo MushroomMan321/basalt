@@ -965,7 +965,7 @@ bool test_r2_decode_kernels() {
         cudaMalloc(&d_os5, static_cast<size_t>(mT) * mH * 256 * 2);
         cudaMalloc(&d_obref, static_cast<size_t>(mH) * 256 * 2);
         cudaMalloc(&d_ob1, static_cast<size_t>(mH) * 256 * 2);
-        cudaMalloc(&d_sbuf, 256u * mH * kDsaSplitRowFloats * sizeof(float));
+        cudaMalloc(&d_sbuf, 512u * mH * kDsaSplitRowFloats * sizeof(float));
         launch_dsa_kv_write_528(d_km, d_vm, d_mslots, d_kv528, mSeq, nullptr);
         launch_dsa_kv_write_bf16(d_km, d_vm, d_mslots, d_kvbf, mSeq, nullptr);
         launch_dsa_sparse_mqa_attn(d_qm, d_kv528, d_msel, d_oref, mT, mTopk, nullptr, nullptr, mH);
@@ -2194,7 +2194,7 @@ bool test_item140_nonweight_fusions() {
         __nv_bfloat16 *d_or = nullptr, *d_oc = nullptr;
         float* d_sb = nullptr;
         cudaMalloc(&d_or, q_dim * 2); cudaMalloc(&d_oc, q_dim * 2);
-        cudaMalloc(&d_sb, 256u * 16u * kDsaSplitRowFloats * sizeof(float));
+        cudaMalloc(&d_sb, 512u * 16u * kDsaSplitRowFloats * sizeof(float));
         launch_dsa_sparse_mqa_attn(d_q, d_kv_r, d_tk, d_or, 1, 2048, nullptr, d_sb, 16, 0, false);
         launch_dsa_sparse_mqa_attn(d_qkv, d_kv_f, d_tk, d_oc, 1, 2048, nullptr, d_sb, 16, qkv_stride, true);
         auto e_s48 = compare_f32(bf16_vec_to_f32(from_dev(reinterpret_cast<uint16_t*>(d_oc), q_dim)),
@@ -2339,6 +2339,229 @@ bool test_item140_nonweight_fusions() {
         cudaFree(d_x); cudaFree(d_b); cudaFree(d_c); cudaFree(d_w1); cudaFree(d_w2); cudaFree(d_bias);
         cudaFree(d_y1); cudaFree(d_y2); cudaFree(d_res); cudaFree(d_yf);
         cudaFree(d_log); cudaFree(d_a1); cudaFree(d_a2); cudaFree(d_p2);
+    }
+
+    // 7. Wave-3 DSA batch-width invariance (T=1..8 solo + c=4/8/16 batched shared16 attention & TC indexer).
+    {
+        constexpr int kSeq = 2048;
+        constexpr int kTopk = 2048;
+        constexpr int kHeads = 16;
+        constexpr int kDim = 256;
+        constexpr int kIdxDim = 128;
+        constexpr int kIdxHeads = 4;
+        constexpr int kMaxT = 32;
+        constexpr int kSess = 16;
+
+        std::vector<__nv_bfloat16> h_q(kMaxT * kHeads * kDim);
+        std::vector<uint8_t> h_kv(kSeq * 528u);
+        std::vector<uint8_t> h_ik(kSeq * 132u);
+        std::vector<uint8_t> h_iq(kMaxT * kIdxHeads * kIdxDim);
+        std::vector<float> h_iw(kMaxT * kIdxHeads);
+        std::vector<int32_t> h_tk(kMaxT * kTopk);
+        std::vector<int32_t> h_lens(kMaxT, kSeq);
+
+        for (size_t i = 0; i < h_q.size(); ++i) {
+            h_q[i] = __float2bfloat16(0.25f * std::sin(static_cast<float>(i) * 0.013f));
+        }
+        for (int s = 0; s < kSeq; ++s) {
+            uint8_t* row = h_kv.data() + static_cast<size_t>(s) * 528u;
+            for (int j = 0; j < 512; ++j) row[j] = static_cast<uint8_t>(((s * 7 + j * 13) & 0x3Fu) | 0x20u);
+            float sc[4] = {0.0625f, 0.0625f, 0.0625f, 0.0625f};
+            std::memcpy(row + 512, sc, 16);
+            uint8_t* ir = h_ik.data() + static_cast<size_t>(s) * 132u;
+            for (int j = 0; j < 128; ++j) ir[j] = static_cast<uint8_t>(((s * 11 + j * 5) & 0x3Fu) | 0x20u);
+            float isc = 0.0625f;
+            std::memcpy(ir + 128, &isc, 4);
+        }
+        for (size_t i = 0; i < h_iq.size(); ++i) h_iq[i] = static_cast<uint8_t>(((i * 17 + 3) & 0x3Fu) | 0x20u);
+        for (size_t i = 0; i < h_iw.size(); ++i) h_iw[i] = 0.25f + 0.05f * static_cast<float>(i % 7);
+        for (int t = 0; t < kMaxT; ++t) {
+            for (int j = 0; j < kTopk; ++j) h_tk[t * kTopk + j] = j;
+        }
+
+        __nv_bfloat16 *d_q = nullptr, *d_o1 = nullptr, *d_o4 = nullptr, *d_o8 = nullptr;
+        __nv_bfloat16 *d_ob8 = nullptr, *d_ob16 = nullptr, *d_ob18 = nullptr, *d_ob32 = nullptr, *d_oref = nullptr;
+        uint8_t *d_kv = nullptr, *d_ik = nullptr, *d_iq = nullptr;
+        float *d_iw = nullptr, *d_sb = nullptr, *d_sc1 = nullptr, *d_sc8 = nullptr, *d_sc_b = nullptr;
+        int32_t *d_tk = nullptr, *d_lens = nullptr;
+        cudaMalloc(&d_q, h_q.size() * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_o1, kMaxT * kHeads * kDim * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_o4, kMaxT * kHeads * kDim * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_o8, kMaxT * kHeads * kDim * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_ob8, kMaxT * kHeads * kDim * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_ob16, kMaxT * kHeads * kDim * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_ob18, kMaxT * kHeads * kDim * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_ob32, kMaxT * kHeads * kDim * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_oref, kMaxT * kHeads * kDim * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_kv, h_kv.size());
+        cudaMalloc(&d_ik, h_ik.size());
+        cudaMalloc(&d_iq, h_iq.size());
+        cudaMalloc(&d_iw, h_iw.size() * sizeof(float));
+        cudaMalloc(&d_sb, static_cast<size_t>(512) * kHeads * kDsaSplitRowFloats * sizeof(float));
+        cudaMalloc(&d_sc1, static_cast<size_t>(kMaxT) * kSeq * sizeof(float));
+        cudaMalloc(&d_sc8, static_cast<size_t>(kMaxT) * kSeq * sizeof(float));
+        cudaMalloc(&d_sc_b, static_cast<size_t>(kMaxT) * kSeq * sizeof(float));
+        cudaMalloc(&d_tk, h_tk.size() * sizeof(int32_t));
+        cudaMalloc(&d_lens, h_lens.size() * sizeof(int32_t));
+
+        cudaMemcpy(d_q, h_q.data(), h_q.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_kv, h_kv.data(), h_kv.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_ik, h_ik.data(), h_ik.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_iq, h_iq.data(), h_iq.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_iw, h_iw.data(), h_iw.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_tk, h_tk.data(), h_tk.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_lens, h_lens.data(), h_lens.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+        // Solo T=1 vs T=4 vs T=8 bitwise invariance (both s64_db and compact s48)
+        for (bool compact : {false, true}) {
+            launch_dsa_sparse_mqa_attn(d_q, d_kv, d_tk, d_o1, 1, kTopk, nullptr, d_sb, kHeads, 0, compact);
+            launch_dsa_sparse_mqa_attn(d_q, d_kv, d_tk, d_o4, 4, kTopk, nullptr, d_sb, kHeads, 0, compact);
+            launch_dsa_sparse_mqa_attn(d_q, d_kv, d_tk, d_o8, 8, kTopk, nullptr, d_sb, kHeads, 0, compact);
+            cudaDeviceSynchronize();
+            std::vector<uint16_t> b1(kHeads * kDim), b4(kHeads * kDim), b8(kHeads * kDim);
+            cudaMemcpy(b1.data(), d_o1, b1.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(b4.data(), d_o4, b4.size() * 2, cudaMemcpyDeviceToHost);
+            cudaMemcpy(b8.data(), d_o8, b8.size() * 2, cudaMemcpyDeviceToHost);
+            int d14 = 0, d18 = 0;
+            for (size_t i = 0; i < b1.size(); ++i) {
+                if (b1[i] != b4[i]) ++d14;
+                if (b1[i] != b8[i]) ++d18;
+            }
+            const bool pass = (d14 == 0 && d18 == 0);
+            std::printf("  [%s] dsa_sparse_mqa_attn T=1..8 bit-invariance (compact=%d): diffs(1v4)=%d diffs(1v8)=%d\n",
+                        pass ? "PASS" : "FAIL", compact ? 1 : 0, d14, d18);
+            ok &= pass;
+        }
+
+        // Solo indexer score T=1 vs T=8 bitwise invariance when unify_t1=true
+        launch_dsa_indexer_score(d_iq, d_iw, d_ik, d_lens, d_sc1, 1, kSeq, nullptr, /*unify_t1=*/true);
+        launch_dsa_indexer_score(d_iq, d_iw, d_ik, d_lens, d_sc8, 8, kSeq, nullptr, /*unify_t1=*/true);
+        cudaDeviceSynchronize();
+        {
+            std::vector<float> s1(kSeq), s8(kSeq);
+            cudaMemcpy(s1.data(), d_sc1, s1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(s8.data(), d_sc8, s8.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            int d_idx18 = 0;
+            for (int i = 0; i < kSeq; ++i) {
+                if (s1[i] != s8[i]) ++d_idx18;
+            }
+            const bool pass_i = (d_idx18 == 0);
+            std::printf("  [%s] dsa_indexer_score T=1..8 bit-invariance (unify_t1=1): diffs(1v8)=%d\n",
+                        pass_i ? "PASS" : "FAIL", d_idx18);
+            ok &= pass_i;
+        }
+
+        // Batched shared16 MQA attention (S=32 for T<=16, S=16 for T=17..32) + TC indexer parity
+        DsaBatchCaches dc8{}, dc16{}, dc18{}, dc32{};
+        dc8.n_sessions = 4;
+        for (int s = 0; s < 4; ++s) { dc8.kv[s] = d_kv; dc8.idx_k[s] = d_ik; dc8.row_end[s] = (s + 1) * 2; }
+        dc16.n_sessions = 8;
+        for (int s = 0; s < 8; ++s) { dc16.kv[s] = d_kv; dc16.idx_k[s] = d_ik; dc16.row_end[s] = (s + 1) * 2; }
+        dc18.n_sessions = 9;
+        for (int s = 0; s < 9; ++s) { dc18.kv[s] = d_kv; dc18.idx_k[s] = d_ik; dc18.row_end[s] = (s + 1) * 2; }
+        dc32.n_sessions = kSess;
+        for (int s = 0; s < kSess; ++s) { dc32.kv[s] = d_kv; dc32.idx_k[s] = d_ik; dc32.row_end[s] = (s + 1) * 2; }
+
+        launch_dsa_sparse_mqa_attn(d_q, d_kv, d_tk, d_oref, 8, kTopk, nullptr, nullptr, kHeads, 0, false);
+        launch_dsa_sparse_mqa_attn_batch(d_q, dc8, d_tk, d_ob8, 8, kTopk, nullptr, d_sb, kHeads, 0);
+        launch_dsa_sparse_mqa_attn_batch(d_q, dc16, d_tk, d_ob16, 16, kTopk, nullptr, d_sb, kHeads, 0);
+        launch_dsa_sparse_mqa_attn_batch(d_q, dc18, d_tk, d_ob18, 18, kTopk, nullptr, d_sb, kHeads, 0);
+        launch_dsa_sparse_mqa_attn_batch(d_q, dc32, d_tk, d_ob32, 32, kTopk, nullptr, d_sb, kHeads, 0);
+        launch_dsa_indexer_score_batch(d_iq, d_iw, dc32, d_lens, d_sc_b, 32, kSeq, nullptr);
+        cudaDeviceSynchronize();
+
+        std::vector<__nv_bfloat16> h_ref(8 * kHeads * kDim), h_b8(8 * kHeads * kDim), h_b16(8 * kHeads * kDim);
+        std::vector<__nv_bfloat16> h_b18(8 * kHeads * kDim), h_b32(8 * kHeads * kDim);
+        cudaMemcpy(h_ref.data(), d_oref, h_ref.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_b8.data(), d_ob8, h_b8.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_b16.data(), d_ob16, h_b16.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_b18.data(), d_ob18, h_b18.size() * 2, cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_b32.data(), d_ob32, h_b32.size() * 2, cudaMemcpyDeviceToHost);
+        float max_att32 = 0.0f, max_att16 = 0.0f;
+        int inv_s32 = 0, inv_s16 = 0;
+        for (size_t i = 0; i < h_ref.size(); ++i) {
+            max_att32 = std::max(max_att32, std::fabs(__bfloat162float(h_ref[i]) - __bfloat162float(h_b8[i])));
+            max_att16 = std::max(max_att16, std::fabs(__bfloat162float(h_ref[i]) - __bfloat162float(h_b32[i])));
+            if (*reinterpret_cast<const uint16_t*>(&h_b8[i]) != *reinterpret_cast<const uint16_t*>(&h_b16[i])) ++inv_s32;
+            if (*reinterpret_cast<const uint16_t*>(&h_b18[i]) != *reinterpret_cast<const uint16_t*>(&h_b32[i])) ++inv_s16;
+        }
+
+        std::vector<float> h_sr(4 * kSeq), h_sb(4 * kSeq);
+        cudaMemcpy(h_sr.data(), d_sc8, h_sr.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_sb.data(), d_sc_b, h_sb.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        float max_idx = 0.0f;
+        int diff_idx = 0;
+        for (size_t i = 0; i < h_sr.size(); ++i) {
+            max_idx = std::max(max_idx, std::fabs(h_sr[i] - h_sb[i]));
+            if (h_sr[i] != h_sb[i]) ++diff_idx;
+        }
+        const bool pass_b = (max_att32 <= 1e-2f && max_att16 <= 1e-2f &&
+                             inv_s32 == 0 && inv_s16 == 0 && max_idx == 0.0f && diff_idx == 0);
+        std::printf("  [%s] dsa_batch shared16 & TC indexer: s32_max=%.3e inv(8v16)=%d | s16_max=%.3e inv(18v32)=%d | idx_max=%.3e diffs=%d\n",
+                    pass_b ? "PASS" : "FAIL", max_att32, inv_s32, max_att16, inv_s16, max_idx, diff_idx);
+        ok &= pass_b;
+
+        // Batched TC indexer parity with n_tok in {5, 6, 7, 8} (multiple off+=4 iterations per CTA)
+        {
+            constexpr int kWideSess = 4;
+            const int wide_ntok[kWideSess] = {8, 5, 7, 6};
+            const int wide_tot = 26;
+            DsaBatchCaches dc_wide{};
+            dc_wide.n_sessions = kWideSess;
+            int cur_end = 0;
+            for (int s = 0; s < kWideSess; ++s) {
+                cur_end += wide_ntok[s];
+                dc_wide.kv[s] = d_kv;
+                dc_wide.idx_k[s] = d_ik;
+                dc_wide.row_end[s] = cur_end;
+            }
+            std::vector<int32_t> h_lens_wide(wide_tot);
+            for (int t = 0; t < wide_tot; ++t) h_lens_wide[t] = kSeq - (t % 8) * 17;
+            cudaMemcpy(d_lens, h_lens_wide.data(), h_lens_wide.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+
+            // Solo TC reference per session vs single-launch batched kernel
+            int r0 = 0;
+            for (int s = 0; s < kWideSess; ++s) {
+                const int nt = wide_ntok[s];
+                launch_dsa_indexer_score(
+                    d_iq + static_cast<size_t>(r0) * (kIdxHeads * kIdxDim),
+                    d_iw + static_cast<size_t>(r0) * kIdxHeads,
+                    d_ik,
+                    d_lens + r0,
+                    d_sc1 + static_cast<size_t>(r0) * kSeq,
+                    nt, kSeq, nullptr, /*unify_t1=*/true);
+                r0 += nt;
+            }
+            launch_dsa_indexer_score_batch(d_iq, d_iw, dc_wide, d_lens, d_sc_b, wide_tot, kSeq, nullptr);
+            cudaDeviceSynchronize();
+
+            std::vector<float> h_wref(static_cast<size_t>(wide_tot) * kSeq);
+            std::vector<float> h_wbat(static_cast<size_t>(wide_tot) * kSeq);
+            cudaMemcpy(h_wref.data(), d_sc1, h_wref.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_wbat.data(), d_sc_b, h_wbat.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            float max_wdiff = 0.0f;
+            int wbit_diffs = 0;
+            for (size_t i = 0; i < h_wref.size(); ++i) {
+                uint32_t ur = 0, ub = 0;
+                std::memcpy(&ur, &h_wref[i], sizeof(uint32_t));
+                std::memcpy(&ub, &h_wbat[i], sizeof(uint32_t));
+                if (ur != ub) {
+                    ++wbit_diffs;
+                    if (std::isfinite(h_wref[i]) && std::isfinite(h_wbat[i])) {
+                        max_wdiff = std::max(max_wdiff, std::fabs(h_wref[i] - h_wbat[i]));
+                    }
+                }
+            }
+            const bool pass_wide = (wbit_diffs == 0);
+            std::printf("  [%s] dsa_indexer_score_batch n_tok={8,5,7,6} (multi off+=4): max_diff=%.3e bit_diffs=%d\n",
+                        pass_wide ? "PASS" : "FAIL", max_wdiff, wbit_diffs);
+            ok &= pass_wide;
+        }
+
+        cudaFree(d_q); cudaFree(d_o1); cudaFree(d_o4); cudaFree(d_o8);
+        cudaFree(d_ob8); cudaFree(d_ob16); cudaFree(d_ob18); cudaFree(d_ob32); cudaFree(d_oref);
+        cudaFree(d_kv); cudaFree(d_ik); cudaFree(d_iq); cudaFree(d_iw);
+        cudaFree(d_sb); cudaFree(d_sc1); cudaFree(d_sc8); cudaFree(d_sc_b); cudaFree(d_tk); cudaFree(d_lens);
     }
 
     return ok;

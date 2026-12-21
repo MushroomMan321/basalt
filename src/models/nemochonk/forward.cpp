@@ -577,7 +577,7 @@ model::Result NemoChonkForward::init(int64_t max_context) {
     } else {
         cudaMemsetAsync(idx_topk_scratch_, 0, kDsaTopkScratchBytes, stream_);
     }
-    const size_t split_slots = std::max(static_cast<size_t>(W) * static_cast<size_t>(kDsaSplitK), static_cast<size_t>(192));
+    const size_t split_slots = std::max(static_cast<size_t>(W) * static_cast<size_t>(kDsaSplitK), static_cast<size_t>(512));
     ok &= alloc_dev(dsa_split_buf_, split_slots * static_cast<size_t>(dsa_heads_local_) *
                                         static_cast<size_t>(kDsaSplitRowFloats));
 
@@ -759,12 +759,14 @@ model::Result NemoChonkForward::linear_bf16_or_mxfp8(const DevTensor* w, const _
         return {};
     }
     if (w->type == kTypeMxfp8) {
-        if (T == 1 && (K % 128) == 0 && ((reinterpret_cast<uintptr_t>(w->ptr) & 31u) == 0u)) {
+        const bool unify_t1_with_mtp = (model_.config().mtp_depth > 0 && !(tp_ != nullptr && tp_->enabled()));
+        if (!unify_t1_with_mtp && T == 1 && (K % 128) == 0 && ((reinterpret_cast<uintptr_t>(w->ptr) & 31u) == 0u)) {
             launch_mxfp8_planar_fused_t1_bf16(
                 x, static_cast<const uint8_t*>(w->ptr), y, N, K, clamp_relu2_scale, stream_);
             return {};
         }
-        if (T >= 2 && T <= 4 && (K % 128) == 0 && ((reinterpret_cast<uintptr_t>(w->ptr) & 31u) == 0u) &&
+        if (!unify_t1_with_mtp && T >= 2 && T <= 4 && (K % 128) == 0 &&
+            ((reinterpret_cast<uintptr_t>(w->ptr) & 31u) == 0u) &&
             ((compact_gpu_ && K <= 4096) || (N >= 16384 && K == 3072))) {
             launch_mxfp8_planar_fused_t4_bf16(
                 x, static_cast<const uint8_t*>(w->ptr), y, T, N, K, clamp_relu2_scale, stream_);
@@ -933,7 +935,7 @@ model::Result NemoChonkForward::linear_bf16_or_mxfp8(const DevTensor* w, const _
         return {};
     }
     if (w->type == kTypeBf16) {
-        if (T <= 4 && (K % 256 == 0)) {
+        if (T <= 8 && (K % 256 == 0)) {
             launch_bf16_gemv_bf16(x, static_cast<const __nv_bfloat16*>(w->ptr), y, T, N, K, clamp_relu2_scale, stream_);
             return {};
         }
@@ -1020,7 +1022,7 @@ model::Result NemoChonkForward::linear_bf16_to_f32(const DevTensor* w, const __n
         launch_mxfp8_planar_w8a16_f32(x, static_cast<const uint8_t*>(w->ptr), y_f32, T, N, K, stream_);
         return {};
     }
-    if (T <= 4 && (K % 256 == 0)) {
+    if (T <= 8 && (K % 256 == 0)) {
         launch_bf16_gemv_f32(x, static_cast<const __nv_bfloat16*>(w->ptr), y_f32, T, N, K, stream_);
         return {};
     }
@@ -1237,7 +1239,8 @@ model::Result NemoChonkForward::run_dsa_layer_batch(const std::string& prefix, i
                     launch_dsa_indexer_score(
                         idx_q_fp8_ + static_cast<size_t>(row_off + sub) * (g.dsa_heads * g.dsa_dim),
                         idx_w_eff_ + static_cast<size_t>(row_off + sub) * g.dsa_heads,
-                        idx_k_cache, lens_ptr + row_off + sub, idx_scores_, sub_n, max_seq, stream_);
+                        idx_k_cache, lens_ptr + row_off + sub, idx_scores_, sub_n, max_seq, stream_,
+                        /*unify_t1=*/model_.config().mtp_depth > 0);
                 }
                 launch_dsa_indexer_topk(
                     idx_scores_, lens_ptr + row_off + sub,
@@ -1412,7 +1415,12 @@ model::Result NemoChonkForward::finish_moe_routed(const std::string& prefix, con
     const bool use_det_w2_outer = !tp_on && T <= kMaxWindowTokens && n_ff_exp == 4096 && n_lat == 768 &&
                                   w2_partial_scratch_ != nullptr;
     const bool use_det_w2_prefill_outer = !tp_on && T > kMaxWindowTokens && n_ff_exp == 4096 && n_lat == 768;
-    const bool fuse_rmsnorm_det_outer = use_det_w2_outer && T == 1 && top_k == 10 &&
+    // Keep trunk T=1 aligned with T=2..8 MMA when MTP is active so dynamic DraftPolicy window sizing
+    // never perturbs trunk logits; keep the B=1 MTP drafter (mtp.0.) on exact W4A16 for full draft accuracy.
+    const bool is_mtp_layer = (prefix.size() >= 4 && prefix[0] == 'm' && prefix[1] == 't' && prefix[2] == 'p');
+    const bool unify_t1_with_mtp = (model_.config().mtp_depth > 0 && !tp_on && !is_mtp_layer && use_det_w2_outer);
+    const bool use_t1_indexed_moe = (T == 1) && !unify_t1_with_mtp;
+    const bool fuse_rmsnorm_det_outer = use_det_w2_outer && use_t1_indexed_moe && top_k == 10 &&
                                         w_up && w_up->ptr && w_up->type == kTypeMxfp8 &&
                                         ((reinterpret_cast<uintptr_t>(w_up->ptr) & 31u) == 0u);
     const bool fuse_det_rmsnorm_only = use_det_w2_outer && !fuse_rmsnorm_det_outer && n_lat == 768 &&
@@ -1427,7 +1435,7 @@ model::Result NemoChonkForward::finish_moe_routed(const std::string& prefix, con
             cudaMemsetAsync(y_lat_accum_, 0, static_cast<size_t>(T) * n_lat * sizeof(float), stream_);
         }
         if (d.all_vram_fast) {
-            if (T == 1) {
+            if (use_t1_indexed_moe) {
                 launch_mxfp4_nongated_w1_indexed(
                     d.d_expert_table, d_topk_ids_, h_lat_, moe_mid_, 1, top_k, n_lat, n_ff_exp, g.clamped_relu2_limit, stream_);
                 if (use_det_w2) {
@@ -1562,7 +1570,8 @@ model::Result NemoChonkForward::finish_moe_routed(const std::string& prefix, con
                                        h_ffn, sh_mid_, u_shared, T, n_ff_exp, D, g.clamped_relu2_limit); !r.ok()) return r;
     if (auto r = run_routed_experts(); !r.ok()) return r;
     const bool fuse_rmsnorm_det = d.all_vram_fast && fuse_rmsnorm_det_outer;
-    if (activation_tap_ == nullptr && T <= 4 && n_lat == 768 && w_up && w_up->ptr && w_up->type == kTypeMxfp8 &&
+    if (activation_tap_ == nullptr && !(d.all_vram_fast && fuse_det_rmsnorm_only) &&
+        T <= 4 && n_lat == 768 && w_up && w_up->ptr && w_up->type == kTypeMxfp8 &&
         ((reinterpret_cast<uintptr_t>(w_up->ptr) & 31u) == 0u)) {
         launch_mxfp8_planar_fused_rmsnorm_bf16(
             fuse_rmsnorm_det ? w2_partial_scratch_ : y_lat_accum_,
@@ -1621,7 +1630,8 @@ model::Result NemoChonkForward::run_moe_chunked(const std::string& prefix, int m
         if (!use_det_w2 && !use_det_w2_prefill) {
             cudaMemsetAsync(y_lat_accum_, 0, static_cast<size_t>(T) * n_lat * sizeof(float), stream_);
         }
-        if (T == 1) {
+        const bool is_mtp_layer = (prefix.size() >= 4 && prefix[0] == 'm' && prefix[1] == 't' && prefix[2] == 'p');
+        if (T == 1 && !(model_.config().mtp_depth > 0 && !is_mtp_layer && use_det_w2)) {
             launch_mxfp4_nongated_w1_indexed(
                 d.d_expert_table, d_topk_ids_, h_lat_, moe_mid_, 1, top_k, n_lat, n_ff_exp, g.clamped_relu2_limit, stream_);
             if (use_det_w2) {

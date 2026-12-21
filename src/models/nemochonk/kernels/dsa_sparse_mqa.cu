@@ -566,6 +566,7 @@ __device__ void dsa_indexer_topk_stage(
             return;
         }
 
+        __syncthreads();
         if (tid == 0) {
             s_prefix_val = (b_thr << kTopkShift);
             s_done = 0u;
@@ -625,6 +626,7 @@ __device__ void dsa_indexer_topk_stage(
             remaining = s_count;
         }
         const uint32_t thr = s_prefix_val;
+        __syncthreads();
         if (tid == 0) s_count = cnt_gt;
         __syncthreads();
         if (!overflow) {
@@ -715,6 +717,7 @@ __device__ void dsa_indexer_topk_stage(
     }
 
     const uint32_t threshold = s_prefix_val;
+    __syncthreads();
     if (tid == 0) s_count = 0u;
     __syncthreads();
 
@@ -1139,10 +1142,7 @@ __device__ void dsa_indexer_topk_emit_p2_stage(
         for (int i = tid; i < kTopkBins; i += 256) gh[i] = 0u;
     }
 
-    __shared__ uint32_t s_tie_full;
-    if (tid == 0) s_tie_full = 0u;
-    __syncthreads();
-
+    bool tie_full = false;
     uint32_t t_min = 0xFFFFFFFFu;
     uint32_t t_max = 0u;
     auto handle_elem = [&](int j, float val) {
@@ -1155,11 +1155,11 @@ __device__ void dsa_indexer_topk_emit_p2_stage(
         } else if (bin == b_thr) {
             t_min = min(t_min, key);
             t_max = max(t_max, key);
-            if (!s_tie_full) {
+            if (!tie_full) {
                 uint32_t p = 0u;
                 asm volatile("atom.relaxed.gpu.add.u32 %0, [%1], 1;" : "=r"(p) : "l"(&g_meta[tok * 8 + 2]) : "memory");
                 if (p < static_cast<uint32_t>(kTopkTieCap)) ties[p] = j;
-                else s_tie_full = 1u;
+                else tie_full = true;
             }
         }
     };
@@ -1237,7 +1237,7 @@ __device__ void dsa_indexer_topk_emit_p2_stage(
     const uint32_t max_tie = __ldcg(&g_meta[tok * 8 + 5]);
     if (tid == 0) g_meta[tok * 8 + 3] = 0u;
     if (cnt_gt >= static_cast<uint32_t>(topk)) {
-        for (int i = tid; i < topk; i += 256) s_dst[i] = dst[i];
+        for (int i = tid; i < topk; i += 256) s_dst[i] = __ldcg(&dst[i]);
         __syncthreads();
         bitset_sort_asc_256(s_dst, s_bits, s_wsum, topk, seq_len, tid, dst);
         return;
@@ -1246,7 +1246,7 @@ __device__ void dsa_indexer_topk_emit_p2_stage(
     uint32_t remaining = static_cast<uint32_t>(topk) - cnt_gt;
     const bool overflow = (raw_ties > static_cast<uint32_t>(kTopkTieCap));
     if (!overflow && raw_ties <= remaining) {
-        for (uint32_t i = tid; i < cnt_gt; i += 256) s_dst[i] = dst[i];
+        for (uint32_t i = tid; i < cnt_gt; i += 256) s_dst[i] = __ldcg(&dst[i]);
         for (uint32_t i = tid; i < raw_ties; i += 256) s_dst[cnt_gt + i] = __ldcg(&ties[i]);
         __syncthreads();
         bitset_sort_asc_256(s_dst, s_bits, s_wsum, static_cast<int>(cnt_gt + raw_ties), seq_len, tid, dst);
@@ -1254,7 +1254,7 @@ __device__ void dsa_indexer_topk_emit_p2_stage(
     }
     // Deterministic uniform-tie overflow fast path (e.g., exact 0.0f ReLU ties in MTP draft at 128K).
     if (min_tie == max_tie) {
-        for (uint32_t i = tid; i < cnt_gt; i += 256) s_dst[i] = dst[i];
+        for (uint32_t i = tid; i < cnt_gt; i += 256) s_dst[i] = __ldcg(&dst[i]);
         if (tid == 0) s_count = cnt_gt;
         __syncthreads();
         emit_ascending_matches_256(seq_len, topk, tid, &s_count, s_wsum, s_dst,
@@ -1339,7 +1339,8 @@ __device__ void dsa_indexer_topk_emit_p2_stage(
     }
 
     const uint32_t thr = s_prefix;
-    for (uint32_t i = tid; i < cnt_gt; i += 256) s_dst[i] = dst[i];
+    for (uint32_t i = tid; i < cnt_gt; i += 256) s_dst[i] = __ldcg(&dst[i]);
+    __syncthreads();
     if (tid == 0) s_count = cnt_gt;
     __syncthreads();
     if (!overflow) {
@@ -2309,6 +2310,15 @@ extern "C" __global__ __launch_bounds__(256) void dsa_sparse_mqa_reduce_s24_kern
         split_buf, out, n_heads);
 }
 
+extern "C" __global__ __launch_bounds__(256) void dsa_sparse_mqa_reduce_s16_kernel(
+    const float* __restrict__ split_buf,
+    __nv_bfloat16* __restrict__ out,
+    int n_heads) {
+    dsa_sparse_mqa_reduce_n_stage<16>(
+        static_cast<int>(blockIdx.y), static_cast<int>(blockIdx.x), static_cast<int>(threadIdx.x),
+        split_buf, out, n_heads);
+}
+
 extern "C" __global__ __launch_bounds__(256) void dsa_indexer_topk_kernel(
     const float* __restrict__ scores_in,
     const int32_t* __restrict__ seq_lens,
@@ -2411,7 +2421,8 @@ void launch_dsa_indexer_score(
     float* scores_out,
     int num_tokens,
     int max_seq_len,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool unify_t1) {
     if (num_tokens <= 0 || max_seq_len <= 0) return;
     if (num_tokens >= 16) {
         const dim3 grid((max_seq_len + 31) / 32, (num_tokens + 15) / 16);
@@ -2420,7 +2431,7 @@ void launch_dsa_indexer_score(
         return;
     }
     if ((num_tokens >= 2 && num_tokens <= 8 && max_seq_len >= 2048) ||
-        (num_tokens == 1 && max_seq_len >= 32768)) {
+        (num_tokens == 1 && (max_seq_len >= 32768 || (unify_t1 && max_seq_len >= 2048)))) {
         const int n_ktiles = (max_seq_len + 31) / 32;
         const unsigned grid_x = static_cast<unsigned>(n_ktiles < 384 ? n_ktiles : 384);
         if (num_tokens <= 4) {
@@ -2489,43 +2500,21 @@ void launch_dsa_sparse_mqa_attn(
     bool compact_gpu) {
     if (num_tokens <= 0 || topk <= 0 || n_heads <= 0) return;
     if (split_scratch != nullptr && topk >= 256 && num_tokens <= 8 && n_heads <= kMqaHeads) {
-        if (num_tokens == 1) {
-            if (compact_gpu) {
-                const dim3 grid_split(48u, 1u);
-                dsa_sparse_mqa_shared16_s48_kernel<<<grid_split, kAttnThreads, 0, stream>>>(
-                    q_mqa, kv_cache_528, topk_indices, split_scratch, topk, n_heads, q_stride);
-                const dim3 grid_red(static_cast<unsigned>(n_heads), 1u);
-                dsa_sparse_mqa_reduce_s48_kernel<<<grid_red, 256, 0, stream>>>(split_scratch, out, n_heads);
-                return;
-            }
-            const dim3 grid_split(64u, 1u);
-            dsa_sparse_mqa_shared16_s64_db_kernel<<<grid_split, kAttnThreads, 0, stream>>>(
-                q_mqa, kv_cache_528, topk_indices, split_scratch, topk, n_heads, q_stride);
-            const dim3 grid_red(static_cast<unsigned>(n_heads), 1u);
-            dsa_sparse_mqa_reduce_s64_kernel<<<grid_red, 256, 0, stream>>>(split_scratch, out, n_heads);
-            return;
-        }
-        if (num_tokens == 2) {
-            const dim3 grid_split(48u, 2u);
+        // Keep split-K reduction order identical across all solo/MTP decode window widths (T = 1..8)
+        // so dynamic DraftPolicy / suffix window sizing never perturbs greedy outputs.
+        if (compact_gpu) {
+            const dim3 grid_split(48u, static_cast<unsigned>(num_tokens));
             dsa_sparse_mqa_shared16_s48_kernel<<<grid_split, kAttnThreads, 0, stream>>>(
                 q_mqa, kv_cache_528, topk_indices, split_scratch, topk, n_heads, q_stride);
-            const dim3 grid_red(static_cast<unsigned>(n_heads), 2u);
+            const dim3 grid_red(static_cast<unsigned>(n_heads), static_cast<unsigned>(num_tokens));
             dsa_sparse_mqa_reduce_s48_kernel<<<grid_red, 256, 0, stream>>>(split_scratch, out, n_heads);
             return;
         }
-        if (num_tokens == 3) {
-            const dim3 grid_split(32u, 3u);
-            dsa_sparse_mqa_shared16_s32_kernel<<<grid_split, kAttnThreads, 0, stream>>>(
-                q_mqa, kv_cache_528, topk_indices, split_scratch, topk, n_heads, q_stride);
-            const dim3 grid_red(static_cast<unsigned>(n_heads), 3u);
-            dsa_sparse_mqa_reduce_s32_kernel<<<grid_red, 256, 0, stream>>>(split_scratch, out, n_heads);
-            return;
-        }
-        const dim3 grid_split(24u, static_cast<unsigned>(num_tokens));
-        dsa_sparse_mqa_shared16_s24_kernel<<<grid_split, kAttnThreads, 0, stream>>>(
+        const dim3 grid_split(64u, static_cast<unsigned>(num_tokens));
+        dsa_sparse_mqa_shared16_s64_db_kernel<<<grid_split, kAttnThreads, 0, stream>>>(
             q_mqa, kv_cache_528, topk_indices, split_scratch, topk, n_heads, q_stride);
         const dim3 grid_red(static_cast<unsigned>(n_heads), static_cast<unsigned>(num_tokens));
-        dsa_sparse_mqa_reduce_s24_kernel<<<grid_red, 256, 0, stream>>>(split_scratch, out, n_heads);
+        dsa_sparse_mqa_reduce_s64_kernel<<<grid_red, 256, 0, stream>>>(split_scratch, out, n_heads);
         return;
     }
     if (split_scratch != nullptr && topk >= 256 && num_tokens <= 64) {
@@ -2707,6 +2696,78 @@ void launch_dsa_kv_and_indexer_prep_528_batch(
         slot_mapping, q_idx_fp8, w_eff_out, caches, k_norm_eps, amax_floor);
 }
 
+extern "C" __global__ __launch_bounds__(128, 6) void dsa_indexer_score_smallt_batch_kernel(
+    const uint8_t* __restrict__ q_idx_fp8,
+    const float* __restrict__ w_eff,
+    DsaBatchCaches caches,
+    const int32_t* __restrict__ seq_lens,
+    float* __restrict__ scores_out,
+    int max_seq_len) {
+    const int s = static_cast<int>(blockIdx.y);
+    if (s >= caches.n_sessions) return;
+    const int row_start = (s == 0) ? 0 : caches.row_end[s - 1];
+    const int n_tok = caches.row_end[s] - row_start;
+    if (n_tok <= 0) return;
+    for (int off = 0; off < n_tok; off += 4) {
+        const int cur = min(4, n_tok - off);
+        const int r = row_start + off;
+        dsa_indexer_score_smallt_stage<4>(
+            static_cast<int>(blockIdx.x), static_cast<int>(gridDim.x), static_cast<int>(threadIdx.x),
+            q_idx_fp8 + static_cast<size_t>(r) * (kIdxHeads * kIdxDim),
+            w_eff + static_cast<size_t>(r) * kIdxHeads,
+            caches.idx_k[s],
+            seq_lens + r,
+            scores_out + static_cast<size_t>(r) * max_seq_len,
+            cur, max_seq_len);
+        if (off + 4 < n_tok) __syncthreads();
+    }
+}
+
+extern "C" __global__ __launch_bounds__(512, 2) void dsa_sparse_mqa_shared16_s32_db_batch_kernel(
+    const __nv_bfloat16* __restrict__ q_mqa,
+    DsaBatchCaches caches,
+    const int32_t* __restrict__ topk_indices,
+    float* __restrict__ split_buf,
+    int topk,
+    int n_heads,
+    int q_stride) {
+    const int tok = static_cast<int>(blockIdx.y);
+    const int s = dsa_batch_session(caches, tok);
+    dsa_sparse_mqa_shared16_splitk_stage<32, true>(
+        tok, static_cast<int>(blockIdx.x), static_cast<int>(threadIdx.x),
+        q_mqa, caches.kv[s], topk_indices, split_buf, topk, n_heads, q_stride);
+}
+
+extern "C" __global__ __launch_bounds__(512, 2) void dsa_sparse_mqa_shared16_s16_db_batch_kernel(
+    const __nv_bfloat16* __restrict__ q_mqa,
+    DsaBatchCaches caches,
+    const int32_t* __restrict__ topk_indices,
+    float* __restrict__ split_buf,
+    int topk,
+    int n_heads,
+    int q_stride) {
+    const int tok = static_cast<int>(blockIdx.y);
+    const int s = dsa_batch_session(caches, tok);
+    dsa_sparse_mqa_shared16_splitk_stage<16, true>(
+        tok, static_cast<int>(blockIdx.x), static_cast<int>(threadIdx.x),
+        q_mqa, caches.kv[s], topk_indices, split_buf, topk, n_heads, q_stride);
+}
+
+extern "C" __global__ __launch_bounds__(512, 2) void dsa_sparse_mqa_shared16_s8_db_batch_kernel(
+    const __nv_bfloat16* __restrict__ q_mqa,
+    DsaBatchCaches caches,
+    const int32_t* __restrict__ topk_indices,
+    float* __restrict__ split_buf,
+    int topk,
+    int n_heads,
+    int q_stride) {
+    const int tok = static_cast<int>(blockIdx.y);
+    const int s = dsa_batch_session(caches, tok);
+    dsa_sparse_mqa_shared16_splitk_stage<8, true>(
+        tok, static_cast<int>(blockIdx.x), static_cast<int>(threadIdx.x),
+        q_mqa, caches.kv[s], topk_indices, split_buf, topk, n_heads, q_stride);
+}
+
 void launch_dsa_indexer_score_batch(
     const uint8_t* q_idx_fp8,
     const float* w_eff,
@@ -2717,6 +2778,15 @@ void launch_dsa_indexer_score_batch(
     int max_seq_len,
     cudaStream_t stream) {
     if (num_tokens <= 0 || max_seq_len <= 0) return;
+    if (caches.n_sessions > 0 && max_seq_len >= 512) {
+        const int n_ktiles = (max_seq_len + 31) / 32;
+        const int target_x = (384 + caches.n_sessions - 1) / caches.n_sessions;
+        const int grid_x = (n_ktiles < target_x) ? n_ktiles : target_x;
+        const dim3 grid(static_cast<unsigned>(grid_x), static_cast<unsigned>(caches.n_sessions));
+        dsa_indexer_score_smallt_batch_kernel<<<grid, 128, 0, stream>>>(
+            q_idx_fp8, w_eff, caches, seq_lens, scores_out, max_seq_len);
+        return;
+    }
     const dim3 grid((max_seq_len + 3) / 4, num_tokens);
     dsa_indexer_score_batch_kernel<<<grid, 128, 0, stream>>>(
         q_idx_fp8, w_eff, caches, seq_lens, scores_out, max_seq_len);
@@ -2734,6 +2804,30 @@ void launch_dsa_sparse_mqa_attn_batch(
     int n_heads,
     int q_stride) {
     if (num_tokens <= 0 || topk <= 0 || n_heads <= 0) return;
+    if (split_scratch != nullptr && topk >= 256 && num_tokens <= 16 && n_heads <= kMqaHeads) {
+        const dim3 grid_split(32u, static_cast<unsigned>(num_tokens));
+        dsa_sparse_mqa_shared16_s32_db_batch_kernel<<<grid_split, kAttnThreads, 0, stream>>>(
+            q_mqa, caches, topk_indices, split_scratch, topk, n_heads, q_stride);
+        const dim3 grid_red(static_cast<unsigned>(n_heads), static_cast<unsigned>(num_tokens));
+        dsa_sparse_mqa_reduce_s32_kernel<<<grid_red, 256, 0, stream>>>(split_scratch, out, n_heads);
+        return;
+    }
+    if (split_scratch != nullptr && topk >= 256 && num_tokens <= 32 && n_heads <= kMqaHeads) {
+        const dim3 grid_split(16u, static_cast<unsigned>(num_tokens));
+        dsa_sparse_mqa_shared16_s16_db_batch_kernel<<<grid_split, kAttnThreads, 0, stream>>>(
+            q_mqa, caches, topk_indices, split_scratch, topk, n_heads, q_stride);
+        const dim3 grid_red(static_cast<unsigned>(n_heads), static_cast<unsigned>(num_tokens));
+        dsa_sparse_mqa_reduce_s16_kernel<<<grid_red, 256, 0, stream>>>(split_scratch, out, n_heads);
+        return;
+    }
+    if (split_scratch != nullptr && topk >= 256 && num_tokens <= 64 && n_heads <= kMqaHeads) {
+        const dim3 grid_split(8u, static_cast<unsigned>(num_tokens));
+        dsa_sparse_mqa_shared16_s8_db_batch_kernel<<<grid_split, kAttnThreads, 0, stream>>>(
+            q_mqa, caches, topk_indices, split_scratch, topk, n_heads, q_stride);
+        const dim3 grid_red(static_cast<unsigned>(n_heads), static_cast<unsigned>(num_tokens));
+        dsa_sparse_mqa_reduce_kernel<<<grid_red, 256, 0, stream>>>(split_scratch, out, n_heads);
+        return;
+    }
     if (split_scratch != nullptr && topk >= 256 && num_tokens <= 64) {
         const dim3 grid_split(static_cast<unsigned>(n_heads), kDsaSplitK, static_cast<unsigned>(num_tokens));
         dsa_sparse_mqa_splitk_batch_kernel<<<grid_split, kSplitThreads, 0, stream>>>(

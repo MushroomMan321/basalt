@@ -412,6 +412,7 @@ __device__ void select_top_blocks_stage(
         sm_hist[tid] = 0u;
         __syncthreads();
         const uint32_t want = *s_want;
+        const uint32_t need = *s_need;
         for (int i = tid; i < n_ob; i += 256) {
             const uint32_t k = sm_keys[i];
             const bool active = ((k & mask) == want);
@@ -447,7 +448,6 @@ __device__ void select_top_blocks_stage(
         __syncthreads();
         const uint32_t incl = (warp > 0 ? sm_wsum[warp - 1] : 0u) + ws;
         const uint32_t excl = incl - c_bin;
-        const uint32_t need = *s_need;
         if (excl < need && incl >= need) {
             *s_want = want | (static_cast<uint32_t>(255 - tid) << shift);
             *s_need = need - excl;
