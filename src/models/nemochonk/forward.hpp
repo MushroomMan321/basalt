@@ -5,6 +5,8 @@
 // async CPU offload, 4-slot GDP rollback, and --prefix-cache GDP device regions.
 #pragma once
 
+#include "basalt/core/conversation_cache.hpp"
+
 #include "basalt/core/checkpoint_regions.hpp"
 #include "basalt/core/expert_tier.hpp"
 #include "basalt/model/adapter.hpp"
@@ -112,11 +114,22 @@ public:
     /// Teacher-forced chunked MTP pass over prefilled (next_tokens, h_prev) for calibration/verification.
     model::Result run_mtp_teacher_forced(const int32_t* next_tokens, const __nv_bfloat16* h_prev,
                                          int count, int64_t start_mtp_pos);
+    /// Conversation parking: the DSA caches' first `positions` cells, one ConversationKv per layer (the 8 trunk layers,
+    /// then the MTP layer when it has a cache): k = indexer keys, v = the layer's KV. Synchronous.
+    size_t cells_bytes(int64_t positions) const;
+    bool save_cells(std::vector<core::ConversationKv>& kv, int64_t positions, std::string& err) const;
+    bool restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions, std::string& err);
+
     void set_committed_pos(int64_t pos) {
         committed_pos_ = pos;
         mtp_kv_pos_ = pos > 0 ? pos - 1 : 0;
         has_prev_h_ = false;
+        last_draft_valid_ = false;   // drafts of whatever the session held before
+        last_window_n_ = 0;
     }
+    /// The running state's head (has_prev_h_) and extra region (last_trunk_h_) beside the GDP state: MTP continuity.
+    size_t running_extra_bytes() const { return 1 + (last_trunk_h_ != nullptr ? static_cast<size_t>(g_n_embd_) * 2 : 0); }
+    void restore_prev_h(bool valid) { has_prev_h_ = valid && last_trunk_h_ != nullptr && committed_pos_ > 0; }
 
 private:
     model::Result linear_bf16_or_mxfp8(const DevTensor* w, const __nv_bfloat16* x, __nv_bfloat16* y,
@@ -273,6 +286,7 @@ private:
     __nv_bfloat16* h_final_ = nullptr;        // [kPrefillChunk, D]
     __nv_bfloat16* window_final_h_ = nullptr; // [kMaxWindowTokens, D]
     __nv_bfloat16* last_trunk_h_ = nullptr;   // [1, D]
+    int64_t g_n_embd_ = 0;
 
     // GDP scratch
     __nv_bfloat16* gdp_in_buf_ = nullptr;     // [kPrefillChunk, 18528] fused [q|k|v|z|decay|beta]

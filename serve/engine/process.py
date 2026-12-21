@@ -1454,11 +1454,20 @@ class ProcessEngine:
         def ref() -> str:           # where a GEN line has its ids
             return f"#{handle}" + ("+" + ",".join(str(int(t)) for t in extra) if extra else "")
 
+        own: dict[int, tuple[int, int]] = {}   # slot -> (tokens, epoch): what this request's own last run left there
+
         def meets() -> list[int]:   # what each slot still covers of the prompt: nothing once the slot changed
-            return [m if e == self.slot_epoch[b] else 0 for b, (m, e) in enumerate(zip(meet, epoch))]
+            out = [m if e == self.slot_epoch[b] else 0 for b, (m, e) in enumerate(zip(meet, epoch))]
+            # PMATCH matches the held prompt without the tokens generated since: what this request's own run left
+            # in a slot (all of it the prompt goes on from) counts while that slot has not moved on
+            for b, (t, e) in own.items():
+                if b < len(out) and e == self.slot_epoch[b]:
+                    out[b] = max(out[b], t)
+            return out
 
         def note(slot: int) -> None:     # the slot now holds a start of the prompt: its own run's tokens
             meet[slot], epoch[slot] = self.slot_held[slot], self.slot_epoch[slot]
+            own[slot] = (self.slot_held[slot], self.slot_epoch[slot])
         ok = yield from self._take_control(cancel, size())
         if not ok:
             return
