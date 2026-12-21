@@ -88,6 +88,8 @@ public:
     const void* draft_head_q80() const { return draft_head_q80_; }
     const void* draft_head_screen() const { return draft_head_screen_; }
     int draft_head_vocab() const { return draft_head_vocab_; }
+    /// Lossless 2-stage 1-bit coarse screen for EXL3 target output.weight (108 MiB; null if non-EXL3 or TP>1).
+    const void* target_head_screen() const { return target_head_screen_; }
     const void* vision_dev() const { return vision_dev_; }
     bool has_trunk_overlay() const { return has_trunk_overlay_; }
 
@@ -143,6 +145,7 @@ private:
     void* draft_head_q80_ = nullptr;
     void* draft_head_screen_ = nullptr;
     int draft_head_vocab_ = 0;
+    void* target_head_screen_ = nullptr;
     void* vision_dev_ = nullptr;   ///< non-null only when --vision resident
     bool has_trunk_overlay_ = false;
 };

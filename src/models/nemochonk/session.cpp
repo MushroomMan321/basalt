@@ -90,7 +90,11 @@ model::Result NemoChonkSession::decode_window(const model::DecodeRequest& r) {
     }
     if (r.pos == 0) current_pos_ = 0;
     const bool save_snaps = r.n_tokens > 1 && r.n_tokens <= kGdpRollbackSlots;
-    if (model::Result res = fwd_->run_trunk(r.tokens, r.n_tokens, r.pos, /*compute_logits=*/true, save_snaps); !res.ok()) {
+    const bool greedy = (r.sampling == nullptr || r.sampling->greedy || r.sampling->temperature <= 0.0f);
+    const bool screen_greedy = greedy && !fwd_->has_logit_bias() && r.logits == nullptr &&
+                               (r.sampling == nullptr || (r.sampling->logit_bias == nullptr && r.sampling->penalty_last_n <= 0)) &&
+                               model_.target_head_screen() != nullptr && model_.tp_size() == 1;
+    if (model::Result res = fwd_->run_trunk(r.tokens, r.n_tokens, r.pos, /*compute_logits=*/true, save_snaps, screen_greedy); !res.ok()) {
         return res;
     }
     if (model::Result res = fwd_->sample_window(r); !res.ok()) {
@@ -131,17 +135,22 @@ model::Result NemoChonkSession::decode_batch(ModelSession* const* sessions, cons
 
     std::vector<NemoChonkForward::BatchSlice> slices;
     slices.reserve(static_cast<size_t>(n));
+    bool all_fast_greedy = (model_.target_head_screen() != nullptr && model_.tp_size() == 1);
     for (int i = 0; i < n; ++i) {
         auto* s = dynamic_cast<NemoChonkSession*>(sessions[i]);
         if (!s || !s->fwd_) return {model::Status::Error, "nemochonk: invalid session in decode_batch"};
         if (reqs[i].n_tokens <= 0) continue;
         if (reqs[i].pos == 0) s->current_pos_ = 0;
         const bool snaps = reqs[i].n_tokens > 1 && reqs[i].n_tokens <= kGdpRollbackSlots;
+        const bool greedy = (reqs[i].sampling == nullptr || reqs[i].sampling->greedy || reqs[i].sampling->temperature <= 0.0f);
+        const bool fg = greedy && !s->fwd_->has_logit_bias() && reqs[i].logits == nullptr &&
+                        (reqs[i].sampling == nullptr || (reqs[i].sampling->logit_bias == nullptr && reqs[i].sampling->penalty_last_n <= 0));
+        if (!fg) all_fast_greedy = false;
         slices.push_back({s->fwd_.get(), reqs[i].tokens, reqs[i].n_tokens, reqs[i].pos, snaps});
     }
     if (slices.empty()) return {};
 
-    if (model::Result res = fwd_->run_trunk_batch(slices, /*compute_logits=*/true); !res.ok()) return res;
+    if (model::Result res = fwd_->run_trunk_batch(slices, /*compute_logits=*/true, all_fast_greedy); !res.ok()) return res;
 
     std::vector<NemoChonkForward*> owners;
     owners.reserve(static_cast<size_t>(n));

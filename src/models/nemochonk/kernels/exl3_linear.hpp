@@ -54,6 +54,17 @@ void launch_exl3_dense_linear_f32(
     int32_t* tickets_scratch,
     cudaStream_t stream);
 
+/// Dequantize a contiguous slice of EXL3 output blocks [ob_offset .. ob_offset + n_ob_chunk) -> BF16 [n_ob_chunk*128, K].
+void launch_exl3_dequant_blocks_to_bf16(
+    const void* w_dev,
+    __nv_bfloat16* w_bf16_chunk,
+    int k2,
+    int ob_offset,
+    int n_ob_chunk,
+    int N,
+    int K,
+    cudaStream_t stream);
+
 /// Dequantize a dense EXL3 matrix (laid out per exl3_dev_layout, K2=8 repacked) -> BF16 [N, K] for prefill cuBLAS GEMM.
 void launch_exl3_dequant_to_bf16(
     const void* w_dev,

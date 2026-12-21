@@ -8,6 +8,7 @@
 #include "basalt/log.hpp"
 #include "models/nemochonk/kernels/dsa_sparse_mqa.hpp"
 #include "models/nemochonk/kernels/exl3_linear.hpp"
+#include "models/nemochonk/kernels/exl3_lmhead_screen.hpp"
 #include "models/nemochonk/kernels/gdp_rank3.hpp"
 #include "models/nemochonk/kernels/latent_moe.hpp"
 #include "models/nemochonk/kernels/mxfp8_linear.hpp"
@@ -237,6 +238,10 @@ NemoChonkForward::~NemoChonkForward() {
     if (exl3_act_scratch_) {
         cudaFree(exl3_act_scratch_);
         exl3_act_scratch_ = nullptr;
+    }
+    if (lmhead_screen_scratch_) {
+        cudaFree(lmhead_screen_scratch_);
+        lmhead_screen_scratch_ = nullptr;
     }
 
     free_dev(d_logits_);
@@ -1811,13 +1816,14 @@ model::Result NemoChonkForward::run_mtp_teacher_forced(const int32_t* next_token
 }
 
 model::Result NemoChonkForward::run_trunk(const int32_t* tokens, int n_tokens, int64_t pos,
-                                          bool compute_logits, bool save_gdp_snapshots) {
+                                          bool compute_logits, bool save_gdp_snapshots,
+                                          bool screen_greedy) {
     std::vector<BatchSlice> single = {{this, tokens, n_tokens, pos, save_gdp_snapshots}};
-    return run_trunk_batch(single, compute_logits);
+    return run_trunk_batch(single, compute_logits, screen_greedy);
 }
 
 model::Result NemoChonkForward::emit_trunk_kernels(const std::vector<BatchSlice>& slices, int n_tokens,
-                                                   bool compute_logits, int seq_bucket) {
+                                                   bool compute_logits, bool screen_greedy, int seq_bucket) {
     const Geometry& g = model_.geo();
     const int D = g.n_embd;
     const int gdp_q_dim = gdp_heads_local_ * g.gdp_k_dim;
@@ -2173,7 +2179,21 @@ model::Result NemoChonkForward::emit_trunk_kernels(const std::vector<BatchSlice>
 
     if (compute_logits) {
         const DevTensor* out_w = model_.tensor("output.weight");
-        if (auto r = linear_bf16_to_f32(out_w, h_final_, d_logits_, n_tokens, n_vocab_local_, D); !r.ok()) return r;
+        const bool use_2stage =
+            screen_greedy && activation_tap_ == nullptr &&
+            n_tokens <= kExl3LmHeadScreenMaxTokens &&
+            model_.target_head_screen() != nullptr && lmhead_screen_scratch_ != nullptr &&
+            exl3_act_scratch_ != nullptr && out_w != nullptr && out_w->ptr != nullptr &&
+            kernels::cpu::exl3_supported(out_w->type) && !(tp_ != nullptr && tp_->enabled());
+        if (use_2stage) {
+            const int k2 = kernels::cpu::exl3_k2(out_w->type);
+            launch_exl3_lmhead_screen_argmax(
+                h_final_, out_w->ptr, model_.target_head_screen(), d_picks_,
+                k2, n_tokens, n_vocab_local_, D, kExl3LmHeadScreenTopBlocks,
+                exl3_act_scratch_, lmhead_screen_scratch_, stream_);
+        } else {
+            if (auto r = linear_bf16_to_f32(out_w, h_final_, d_logits_, n_tokens, n_vocab_local_, D); !r.ok()) return r;
+        }
         if (g.has_mtp && model_.config().mtp_depth > 0) {
             int row_off = 0;
             for (const BatchSlice& sl : slices) {
@@ -2188,7 +2208,8 @@ model::Result NemoChonkForward::emit_trunk_kernels(const std::vector<BatchSlice>
     return {};
 }
 
-model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& slices, bool compute_logits) {
+model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& slices, bool compute_logits,
+                                                bool screen_greedy) {
     if (!initialized_) return {model::Status::Error, "nemochonk: forward not initialized"};
     if (slices.empty()) return {};
 
@@ -2288,6 +2309,22 @@ model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& s
         }
     }
 
+    const DevTensor* out_w_chk = model_.tensor("output.weight");
+    const bool want_2stage_screen =
+        compute_logits && screen_greedy && activation_tap_ == nullptr && !tp_on_batch &&
+        n_tokens <= kExl3LmHeadScreenMaxTokens &&
+        model_.target_head_screen() != nullptr && exl3_act_scratch_ != nullptr &&
+        out_w_chk != nullptr && out_w_chk->ptr != nullptr &&
+        kernels::cpu::exl3_supported(out_w_chk->type);
+    if (want_2stage_screen && lmhead_screen_scratch_ == nullptr) {
+        const size_t lm_sb = exl3_lmhead_screen_scratch_bytes(kExl3LmHeadScreenMaxTokens, n_vocab_local_, D);
+        if (cudaMalloc(&lmhead_screen_scratch_, lm_sb) != cudaSuccess) {
+            lmhead_screen_scratch_ = nullptr;
+        }
+    }
+    const bool use_2stage_screen = want_2stage_screen && lmhead_screen_scratch_ != nullptr;
+    last_logits_screened_ = use_2stage_screen;
+
     // 100%-VRAM-resident CUDA Graph capture/replay (supports BOTH c=1 solo AND c=4 batched decode!)
     last_window_cold_ = false;
     last_window_capture_ms_ = 0.0;
@@ -2307,6 +2344,7 @@ model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& s
         mix(static_cast<uint64_t>(active_slices->size()));
         mix(static_cast<uint64_t>(n_tokens));
         mix(static_cast<uint64_t>(seq_bucket));
+        mix(static_cast<uint64_t>(use_2stage_screen ? 1 : 0));
         for (const BatchSlice& sl : *active_slices) {
             const bool snaps = sl.save_gdp_snapshots && sl.n_tokens <= kGdpRollbackSlots;
             mix(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(sl.owner)));
@@ -2325,7 +2363,7 @@ model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& s
             const auto cap_t0 = std::chrono::steady_clock::now();
             // Capture on 2nd call for this key (after 1st call warmed cuBLAS plans & workspaces!)
             if (cudaStreamBeginCapture(stream_, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                model::Result r = emit_trunk_kernels(*active_slices, n_tokens, /*compute_logits=*/true, seq_bucket);
+                model::Result r = emit_trunk_kernels(*active_slices, n_tokens, /*compute_logits=*/true, use_2stage_screen, seq_bucket);
                 cudaGraph_t graph = nullptr;
                 const cudaError_t end_err = cudaStreamEndCapture(stream_, &graph);
                 if (r.ok() && end_err == cudaSuccess && graph != nullptr) {
@@ -2338,20 +2376,20 @@ model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& s
                         if (cudaGraphLaunch(exec, stream_) != cudaSuccess) return cuda_err("cudaGraphLaunch first");
                     } else {
                         cudaGraphDestroy(graph);
-                        if (auto r2 = emit_trunk_kernels(*active_slices, n_tokens, /*compute_logits=*/true, seq_bucket); !r2.ok()) return r2;
+                        if (auto r2 = emit_trunk_kernels(*active_slices, n_tokens, /*compute_logits=*/true, use_2stage_screen, seq_bucket); !r2.ok()) return r2;
                     }
                 } else {
                     if (graph) cudaGraphDestroy(graph);
                     cudaGetLastError();
                     if (!r.ok()) return r;
-                    if (auto r2 = emit_trunk_kernels(*active_slices, n_tokens, /*compute_logits=*/true, seq_bucket); !r2.ok()) return r2;
+                    if (auto r2 = emit_trunk_kernels(*active_slices, n_tokens, /*compute_logits=*/true, use_2stage_screen, seq_bucket); !r2.ok()) return r2;
                 }
             } else {
-                if (auto r = emit_trunk_kernels(*active_slices, n_tokens, /*compute_logits=*/true, seq_bucket); !r.ok()) return r;
+                if (auto r = emit_trunk_kernels(*active_slices, n_tokens, /*compute_logits=*/true, use_2stage_screen, seq_bucket); !r.ok()) return r;
             }
         } else {
             last_window_cold_ = true;
-            if (auto r = emit_trunk_kernels(*active_slices, n_tokens, /*compute_logits=*/true, seq_bucket); !r.ok()) return r;
+            if (auto r = emit_trunk_kernels(*active_slices, n_tokens, /*compute_logits=*/true, use_2stage_screen, seq_bucket); !r.ok()) return r;
         }
 
         for (size_t si = 0; si < active_slices->size(); ++si) {
@@ -2360,6 +2398,7 @@ model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& s
             NemoChonkForward* own = sl.owner;
             own->last_window_n_ = sl.n_tokens;
             own->last_window_pos_ = sl.pos;
+            own->last_exec_fwd_ = this;
             own->last_window_has_snaps_ = sl.save_gdp_snapshots && sl.n_tokens <= kGdpRollbackSlots;
             own->last_window_used_ring_ = (!tp_on_batch && all_trunk_vram_resident_ && active_slices->size() == 1 &&
                                            own->last_window_has_snaps_ && sl.n_tokens <= 8 &&
@@ -2369,7 +2408,7 @@ model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& s
         return {};
     }
 
-    if (auto r = emit_trunk_kernels(*active_slices, n_tokens, compute_logits, /*seq_bucket=*/0); !r.ok()) return r;
+    if (auto r = emit_trunk_kernels(*active_slices, n_tokens, compute_logits, use_2stage_screen, /*seq_bucket=*/0); !r.ok()) return r;
 
     if (compute_logits) {
         for (const BatchSlice& sl : *active_slices) {
@@ -2377,6 +2416,7 @@ model::Result NemoChonkForward::run_trunk_batch(const std::vector<BatchSlice>& s
             NemoChonkForward* own = sl.owner;
             own->last_window_n_ = sl.n_tokens;
             own->last_window_pos_ = sl.pos;
+            own->last_exec_fwd_ = this;
             own->last_window_has_snaps_ = sl.save_gdp_snapshots && sl.n_tokens <= kGdpRollbackSlots;
             own->last_window_used_ring_ = (!tp_on_batch && all_trunk_vram_resident_ && active_slices->size() == 1 &&
                                            own->last_window_has_snaps_ && sl.n_tokens <= 8 &&
@@ -2460,7 +2500,9 @@ model::Result NemoChonkForward::sample_slice(const model::DecodeRequest& r, int 
                             static_cast<size_t>(n_vocab) * sizeof(float), cudaMemcpyDeviceToHost, stream_);
         }
     } else {
-        if (fast_greedy) {
+        if (fast_greedy && r.logits == nullptr && last_logits_screened_) {
+            // d_picks_ already holds exact 2-stage screened argmax from the trunk CUDA Graph!
+        } else if (fast_greedy) {
             launch_argmax_f32(slice_logits, slice_picks, T, n_vocab, stream_, d_argmax_val_, d_argmax_idx_);
         } else {
             const int* d_hist = nullptr;
@@ -2532,7 +2574,9 @@ model::Result NemoChonkForward::sample_batch(NemoChonkForward* const* owners, co
         }
         cudaMemcpyAsync(d_picks_, d_local_idx_, static_cast<size_t>(batch_rows) * sizeof(int32_t), cudaMemcpyDeviceToDevice, stream_);
     } else if (!tp_on && all_fast_greedy) {
-        launch_argmax_f32(d_logits_, d_picks_, batch_rows, n_vocab, stream_, d_argmax_val_, d_argmax_idx_);
+        if (!last_logits_screened_) {
+            launch_argmax_f32(d_logits_, d_picks_, batch_rows, n_vocab, stream_, d_argmax_val_, d_argmax_idx_);
+        }
     } else {
         if (tp_on && !d_logits_full_ &&
             !alloc_dev(d_logits_full_, static_cast<size_t>(kMaxWindowTokens) * static_cast<size_t>(n_vocab))) {
@@ -2800,12 +2844,32 @@ model::Result NemoChonkForward::copy_logits(int row, float* out) const {
     if (!initialized_ || !out) return {model::Status::Error, "nemochonk: invalid copy_logits call"};
     if (row < 0 || row >= kMaxWindowTokens) return {model::Status::Refused, "nemochonk: logit row out of range"};
     const size_t n_vocab = static_cast<size_t>(model_.geo().n_vocab);
-    const float* src = d_logits_ + static_cast<size_t>(row) * static_cast<size_t>(n_vocab_local_);
+    const NemoChonkForward* exec = (last_exec_fwd_ != nullptr) ? last_exec_fwd_ : this;
+    const int global_row = (last_exec_fwd_ != nullptr && last_exec_fwd_ != this)
+                               ? (last_window_logit_off_ + row)
+                               : row;
+    if (global_row < 0 || global_row >= kMaxWindowTokens) {
+        return {model::Status::Refused, "nemochonk: logit row out of range"};
+    }
+    const float* src = exec->d_logits_ + static_cast<size_t>(global_row) * static_cast<size_t>(exec->n_vocab_local_);
+    if (exec->last_logits_screened_) {
+        // Lazy exact full-vocab fallback when grammar redraw or logprobs/PPL requests logits after a screened greedy pass.
+        const DevTensor* out_w = model_.tensor("output.weight");
+        const int D = model_.geo().n_embd;
+        auto* mut_exec = const_cast<NemoChonkForward*>(exec);
+        float* dst_row = mut_exec->d_logits_ + static_cast<size_t>(global_row) * static_cast<size_t>(exec->n_vocab_local_);
+        if (auto r = mut_exec->linear_bf16_to_f32(
+                out_w, exec->h_final_ + static_cast<size_t>(global_row) * D, dst_row, 1, exec->n_vocab_local_, D);
+            !r.ok()) {
+            return r;
+        }
+        src = dst_row;
+    }
     if (tp_ && tp_->enabled()) {
         if (!d_logits_full_ && !alloc_dev(d_logits_full_, static_cast<size_t>(kMaxWindowTokens) * n_vocab)) {
             return cuda_err("allocate TP full logits scratch");
         }
-        float* dst = d_logits_full_ + static_cast<size_t>(row) * n_vocab;
+        float* dst = d_logits_full_ + static_cast<size_t>(global_row) * n_vocab;
         std::string terr;
         if (!tp_->allgather_f32(src, dst, static_cast<size_t>(n_vocab_local_), stream_, &terr)) {
             return {model::Status::Error, terr};
@@ -2813,8 +2877,8 @@ model::Result NemoChonkForward::copy_logits(int row, float* out) const {
         src = dst;
     }
     if (cudaMemcpyAsync(out, src, n_vocab * sizeof(float),
-                        cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-        cudaStreamSynchronize(stream_) != cudaSuccess) {
+                        cudaMemcpyDeviceToHost, exec->stream_) != cudaSuccess ||
+        cudaStreamSynchronize(exec->stream_) != cudaSuccess) {
         return cuda_err("copy_logits");
     }
     return {};

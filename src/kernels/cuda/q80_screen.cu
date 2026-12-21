@@ -170,113 +170,6 @@ __global__ void __launch_bounds__(128) q80_screen_score_batch_kernel(const uint4
     }
 }
 
-// Dynamic-SMEM single-weight-pass 2-bit screen scoring for B = 9..16 activations.
-template <int N_IN, int B_MAX>
-__global__ void __launch_bounds__(128, 1) q80_screen_score_batch_dyn_kernel(
-    const uint4* __restrict__ wq,
-    const uint32_t* __restrict__ sc,
-    const px::X81* __restrict__ x_batch,
-    int n_rows, int n_tiles, int batch_n,
-    size_t slot_stride_f2,
-    float2* __restrict__ scratch_f2) {
-    constexpr int NB = N_IN / 32;
-    constexpr int kNw4 = N_IN / 64;
-    constexpr int NW = kNw4 / 4;
-    constexpr int kXiRow = N_IN / 4;
-    extern __shared__ int smem_dyn[];
-    int* xi = smem_dyn;                                             // [batch_n][N_IN / 4]
-    float* xs = reinterpret_cast<float*>(xi + batch_n * kXiRow);    // [batch_n][NB]
-    float* xdd = xs + batch_n * NB;                                 // [batch_n][NB]
-    float* red = xdd + batch_n * NB;                                // [4][32]
-
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int tile = (int) blockIdx.x;
-    const size_t base = ((size_t) tile * kNw4 + warp * NW) * 32 + lane;
-    uint4 w[NW];
-    uint32_t s[NW];
-#pragma unroll
-    for (int j = 0; j < NW; ++j) {
-        w[j] = __ldcs(wq + base + (size_t) j * 32);
-        s[j] = __ldcs(sc + base + (size_t) j * 32);
-    }
-    pdl_wait();
-    for (int b = 0; b < batch_n; ++b) {
-        const px::X81* xb = x_batch + (size_t) b * NB;
-        int* xi_b = xi + b * kXiRow;
-        for (int i = tid; i < kXiRow; i += 128) xi_b[i] = reinterpret_cast<const int*>(xb[i / 8].qs)[i % 8];
-        if (tid < NB) {
-            const int* q = reinterpret_cast<const int*>(xb[tid].qs);
-            int sum = 0;
-#pragma unroll
-            for (int i = 0; i < 8; ++i) sum = DP4A(0x01010101, q[i], sum);
-            const float d8 = __low2float(xb[tid].ds);
-            xdd[b * NB + tid] = d8;
-            xs[b * NB + tid] = d8 * (float) sum;
-        }
-    }
-    __syncthreads();
-
-    float acc[B_MAX];
-#pragma unroll
-    for (int b = 0; b < B_MAX; ++b) acc[b] = 0.0f;
-
-#pragma unroll
-    for (int j = 0; j < NW; ++j) {
-        const int w4 = warp * NW + j;
-        const uint32_t ww[4] = {w[j].x, w[j].y, w[j].z, w[j].w};
-#pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            const int g = 2 * w4 + h;
-            const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (s[j] >> 16) : (s[j] & 0xffff))));
-            for (int b = 0; b < batch_n; ++b) {
-                int P = 0;
-#pragma unroll
-                for (int c = 0; c < 2; ++c) {
-                    const uint32_t v = ww[2 * h + c];
-                    const int4 x0 = *reinterpret_cast<const int4*>(&xi[b * kXiRow + g * 8 + c * 4]);
-                    P = DP4A((int) (v & 0x03030303u), x0.x, P);
-                    P = DP4A((int) ((v >> 2) & 0x03030303u), x0.y, P);
-                    P = DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
-                    P = DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
-                }
-                acc[b] += sg * (xdd[b * NB + g] * (float) P - 1.5f * xs[b * NB + g]);
-            }
-        }
-    }
-
-    const int row = tile * 32 + lane;
-    for (int b = 0; b < batch_n; ++b) {
-        red[warp * 32 + lane] = acc[b];
-        __syncthreads();
-        if (warp == 0) {
-            float v = red[lane] + red[32 + lane] + red[64 + lane] + red[96 + lane];
-            if (row >= n_rows) v = __int_as_float(0xff800000);
-            float m = v;
-#pragma unroll
-            for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-            float e = v > __int_as_float(0xff800000) ? __expf(v - m) : 0.0f;
-#pragma unroll
-            for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
-            float2* cand = scratch_f2 + (size_t) b * slot_stride_f2;
-            float2* part = cand + (size_t) n_tiles * px::kPer;
-            if (lane == 0) part[tile] = make_float2(m, e);
-            for (int k = 0; k < px::kPer; ++k) {
-                float bv = v;
-                int bi = lane;
-#pragma unroll
-                for (int o = 16; o; o >>= 1) {
-                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-                    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
-                }
-                if (lane == 0) cand[tile * px::kPer + k] = make_float2(bv, __int_as_float(tile * 32 + bi));
-                if (lane == bi) v = __int_as_float(0xff800000);
-            }
-        }
-        if (b + 1 < batch_n) __syncthreads();
-    }
-}
-
 // ---- one row by one warp, in native_mmvq's order
 //
 // native_mmvq's one-column Q8_0 kernel for rows of 32 blocks or more runs a row on four warps: thread t takes blocks
@@ -524,40 +417,40 @@ void q80_screen_top1_batch(const void* screen, const void* head_q8_0, const void
     const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(screen), n_rows, n_in);
     const px::X81* xb = (const px::X81*) x_q8_1_batch;
 
-    if (batch_n == 2) {
-        launch_pdl(q80_screen_score_batch_kernel<3072, 2>, dim3((unsigned) tiles), dim3(128), 0, s,
-                   wq, sc, xb, (int) n_rows, tiles, slot_stride_f2, scratch_f2);
-    } else if (batch_n == 3) {
-        launch_pdl(q80_screen_score_batch_kernel<3072, 3>, dim3((unsigned) tiles), dim3(128), 0, s,
-                   wq, sc, xb, (int) n_rows, tiles, slot_stride_f2, scratch_f2);
-    } else if (batch_n == 4) {
-        launch_pdl(q80_screen_score_batch_kernel<3072, 4>, dim3((unsigned) tiles), dim3(128), 0, s,
-                   wq, sc, xb, (int) n_rows, tiles, slot_stride_f2, scratch_f2);
-    } else if (batch_n == 5) {
-        launch_pdl(q80_screen_score_batch_kernel<3072, 5>, dim3((unsigned) tiles), dim3(128), 0, s,
-                   wq, sc, xb, (int) n_rows, tiles, slot_stride_f2, scratch_f2);
-    } else if (batch_n == 6) {
-        launch_pdl(q80_screen_score_batch_kernel<3072, 6>, dim3((unsigned) tiles), dim3(128), 0, s,
-                   wq, sc, xb, (int) n_rows, tiles, slot_stride_f2, scratch_f2);
-    } else if (batch_n == 7) {
-        launch_pdl(q80_screen_score_batch_kernel<3072, 7>, dim3((unsigned) tiles), dim3(128), 0, s,
-                   wq, sc, xb, (int) n_rows, tiles, slot_stride_f2, scratch_f2);
-    } else if (batch_n == 8) {
-        launch_pdl(q80_screen_score_batch_kernel<3072, 8>, dim3((unsigned) tiles), dim3(128), 0, s,
-                   wq, sc, xb, (int) n_rows, tiles, slot_stride_f2, scratch_f2);
-    } else if (batch_n <= 16) {
-        const size_t smem_b = (size_t) batch_n * ((size_t) (3072 / 4) * sizeof(int) + 2u * (3072 / 32) * sizeof(float)) +
-                              128u * sizeof(float);
-        static bool dyn_attr_set = false;
-        if (!dyn_attr_set) {
-            constexpr size_t kMaxSmem = 16u * ((3072u / 4u) * sizeof(int) + 2u * (3072u / 32u) * sizeof(float)) +
-                                        128u * sizeof(float);
-            cudaFuncSetAttribute(q80_screen_score_batch_dyn_kernel<3072, 16>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kMaxSmem);
-            dyn_attr_set = true;
+    auto launch_score_chunk = [&](int chunk_n, const px::X81* x_ptr, float2* scr_ptr) {
+        if (chunk_n == 1) {
+            launch_pdl(q80_screen_score_kernel<3072>, dim3((unsigned) tiles), dim3(128), 0, s,
+                       wq, sc, x_ptr, (int) n_rows, scr_ptr, scr_ptr + (size_t) tiles * px::kPer);
+        } else if (chunk_n == 2) {
+            launch_pdl(q80_screen_score_batch_kernel<3072, 2>, dim3((unsigned) tiles), dim3(128), 0, s,
+                       wq, sc, x_ptr, (int) n_rows, tiles, slot_stride_f2, scr_ptr);
+        } else if (chunk_n == 3) {
+            launch_pdl(q80_screen_score_batch_kernel<3072, 3>, dim3((unsigned) tiles), dim3(128), 0, s,
+                       wq, sc, x_ptr, (int) n_rows, tiles, slot_stride_f2, scr_ptr);
+        } else if (chunk_n == 4) {
+            launch_pdl(q80_screen_score_batch_kernel<3072, 4>, dim3((unsigned) tiles), dim3(128), 0, s,
+                       wq, sc, x_ptr, (int) n_rows, tiles, slot_stride_f2, scr_ptr);
+        } else if (chunk_n == 5) {
+            launch_pdl(q80_screen_score_batch_kernel<3072, 5>, dim3((unsigned) tiles), dim3(128), 0, s,
+                       wq, sc, x_ptr, (int) n_rows, tiles, slot_stride_f2, scr_ptr);
+        } else if (chunk_n == 6) {
+            launch_pdl(q80_screen_score_batch_kernel<3072, 6>, dim3((unsigned) tiles), dim3(128), 0, s,
+                       wq, sc, x_ptr, (int) n_rows, tiles, slot_stride_f2, scr_ptr);
+        } else if (chunk_n == 7) {
+            launch_pdl(q80_screen_score_batch_kernel<3072, 7>, dim3((unsigned) tiles), dim3(128), 0, s,
+                       wq, sc, x_ptr, (int) n_rows, tiles, slot_stride_f2, scr_ptr);
+        } else {
+            launch_pdl(q80_screen_score_batch_kernel<3072, 8>, dim3((unsigned) tiles), dim3(128), 0, s,
+                       wq, sc, x_ptr, (int) n_rows, tiles, slot_stride_f2, scr_ptr);
         }
-        launch_pdl(q80_screen_score_batch_dyn_kernel<3072, 16>, dim3((unsigned) tiles), dim3(128), smem_b, s,
-                   wq, sc, xb, (int) n_rows, tiles, batch_n, slot_stride_f2, scratch_f2);
+    };
+
+    if (batch_n <= 8) {
+        launch_score_chunk(batch_n, xb, scratch_f2);
+    } else if (batch_n <= 16) {
+        // Two high-occupancy static B<=8 passes instead of a 61 KiB dynamic-SMEM 1-CTA/SM pass.
+        launch_score_chunk(8, xb, scratch_f2);
+        launch_score_chunk(batch_n - 8, xb + 8u * (size_t) (n_in / 32), scratch_f2 + 8u * slot_stride_f2);
     } else {
         const size_t row_bytes = (size_t) (n_in / 32) * sizeof(Q81B);
         for (int i = 0; i < batch_n; ++i) {

@@ -8,6 +8,7 @@
 #include "basalt/log.hpp"
 #include "basalt/platform/file.hpp"
 #include "models/nemochonk/kernels/exl3_linear.hpp"
+#include "models/nemochonk/kernels/exl3_lmhead_screen.hpp"
 #include "models/nemochonk/kernels/mxfp8_linear.hpp"
 #include "models/nemochonk/kernels/nemochonk_ops.hpp"
 #include "models/nemochonk/overlay.hpp"
@@ -53,6 +54,7 @@ NemoChonkModel::~NemoChonkModel() {
     }
     if (draft_head_q80_) cudaFree(draft_head_q80_);
     if (draft_head_screen_) cudaFree(draft_head_screen_);
+    if (target_head_screen_) cudaFree(target_head_screen_);
     if (vision_dev_) cudaFree(vision_dev_);
     if (h_rows_) cudaFreeHost(h_rows_);
     if (h_act_) cudaFreeHost(h_act_);
@@ -666,6 +668,45 @@ bool NemoChonkModel::apply_trunk_overlay(std::string& err) {
         basalt::log::info("nemochonk", "loaded calibrated EXL3 trunk overlay (%d tensors, %.2f GB, lm_head=%.1f bpw) from %s",
                           applied, static_cast<double>(overlay_dev_bytes) / 1e9,
                           static_cast<double>(head_k2) * 0.5, cfg_.trunk_overlay.c_str());
+
+        // Build compact 1-bit coarse target lm_head screen (108 MiB for 262144x3072) when VRAM has headroom.
+        const DevTensor* out_dt = tensor("output.weight");
+        if (out_dt != nullptr && out_dt->ptr != nullptr && out_dt->shape.size() >= 2) {
+            const int K = static_cast<int>(out_dt->shape[0]);
+            const int N = static_cast<int>(out_dt->shape[1]);
+            const int n_ob = N / 128;
+            if ((head_k2 == 8 || head_k2 == 12) && (N % 128) == 0 && n_ob <= 2048 && (K % 512) == 0) {
+                const size_t scr_bytes = exl3_lmhead_screen_bytes(N, K);
+                constexpr int kChunkOb = 64;
+                const size_t tmp_bytes = static_cast<size_t>(kChunkOb) * 128u * static_cast<size_t>(K) * sizeof(__nv_bfloat16);
+                size_t free_b = 0, total_b = 0;
+                if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess &&
+                    free_b > scr_bytes + tmp_bytes + (512ull << 20)) {
+                    __nv_bfloat16* tmp_bf16 = nullptr;
+                    if (cudaMalloc(&target_head_screen_, scr_bytes) == cudaSuccess &&
+                        cudaMalloc(&tmp_bf16, tmp_bytes) == cudaSuccess) {
+                        for (int ob = 0; ob < n_ob; ob += kChunkOb) {
+                            const int cur = std::min(kChunkOb, n_ob - ob);
+                            launch_exl3_dequant_blocks_to_bf16(out_dt->ptr, tmp_bf16, head_k2, ob, cur, N, K, nullptr);
+                            launch_exl3_lmhead_screen_pack_chunk(tmp_bf16, target_head_screen_, ob, cur, N, K, nullptr);
+                        }
+                        if (cudaDeviceSynchronize() == cudaSuccess) {
+                            basalt::log::info("nemochonk",
+                                              "packed 2-stage 1-bit target lm_head screen (%.1f MiB, top-%d blocks)",
+                                              static_cast<double>(scr_bytes) / (1024.0 * 1024.0),
+                                              kExl3LmHeadScreenTopBlocks);
+                        } else {
+                            cudaFree(target_head_screen_);
+                            target_head_screen_ = nullptr;
+                        }
+                    } else if (target_head_screen_ != nullptr) {
+                        cudaFree(target_head_screen_);
+                        target_head_screen_ = nullptr;
+                    }
+                    if (tmp_bf16 != nullptr) cudaFree(tmp_bf16);
+                }
+            }
+        }
     } else {
         basalt::log::info("nemochonk", "loaded calibrated EXL3 trunk overlay (%d tensors, %.2f GB, lm_head=MXFP8) from %s",
                           applied, static_cast<double>(overlay_dev_bytes) / 1e9, cfg_.trunk_overlay.c_str());

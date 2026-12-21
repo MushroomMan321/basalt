@@ -50,11 +50,13 @@ public:
     void sync_gdp_slot0(NemoChonkForward* target) const;
 
     /// Run 40-block trunk over one or more sessions' slices as a single batched weight pass.
-    model::Result run_trunk_batch(const std::vector<BatchSlice>& slices, bool compute_logits);
+    model::Result run_trunk_batch(const std::vector<BatchSlice>& slices, bool compute_logits,
+                                  bool screen_greedy = false);
 
     /// Convenience single-session trunk forward.
     model::Result run_trunk(const int32_t* tokens, int n_tokens, int64_t pos,
-                            bool compute_logits, bool save_gdp_snapshots);
+                            bool compute_logits, bool save_gdp_snapshots,
+                            bool screen_greedy = false);
 
     /// Commit `kept` rows (`1..last_window_n_`) of `target`'s last decode window on `this->stream_`:
     /// rolls back all 32 GDP states to slot `kept-1`, updates MTP DSA KV cache in one merged call,
@@ -78,6 +80,7 @@ public:
 
     /// Set or clear per-token logit bias (`bias == nullptr` clears).
     model::Result set_logit_bias(const float* bias);
+    bool has_logit_bias() const { return logit_bias_on_ && d_logit_bias_ != nullptr; }
     model::Result copy_logits(int row, float* out) const;
 
     /// Run sequential MoE MTP (`mtp_layers.0`) up to `max_n` drafts (zero-sync CUDA-Graphed when VRAM-resident,
@@ -135,7 +138,7 @@ private:
                                       const int32_t* dev_slots = nullptr, const int32_t* dev_lens = nullptr,
                                       bool prequant_h_in = false);
     model::Result emit_trunk_kernels(const std::vector<BatchSlice>& slices, int n_tokens,
-                                     bool compute_logits, int seq_bucket);
+                                     bool compute_logits, bool screen_greedy, int seq_bucket);
     model::Result emit_draft_batch_step(const std::vector<BatchSlice>& bs, int B, int step, int seq_bucket);
     model::Result emit_draft_batch_kernels(NemoChonkForward* const* peers, int B, int max_d, int seq_bucket);
     bool capture_cond_draft_graph(NemoChonkForward* const* peers, int B, int max_d, int seq_bucket, cudaGraphExec_t& out_exec);
@@ -341,6 +344,7 @@ private:
     float* mx8_splitk_buf_ = nullptr;         // [8, kMaxWindowTokens, 18528] FP32 Split-K scratch
     int32_t* mx8_tickets_ = nullptr;          // [4096] zero-initialized ticketed Split-K counters
     void* exl3_act_scratch_ = nullptr;        // split-FP16 activation scratch for calibrated EXL3 overlay
+    void* lmhead_screen_scratch_ = nullptr;   // 2-stage EXL3 target lm_head screen workspace
 
     // Logits, sampling & MTP draft scratch
     float* d_logits_ = nullptr;               // [kMaxWindowTokens, n_vocab_local_]
@@ -393,6 +397,8 @@ private:
     int last_window_n_ = 0;
     int last_window_logit_off_ = 0;
     int last_batch_total_rows_ = 0;
+    bool last_logits_screened_ = false;
+    NemoChonkForward* last_exec_fwd_ = nullptr;
     int64_t last_window_pos_ = 0;
     bool last_window_has_snaps_ = false;
     bool last_window_cold_ = false;

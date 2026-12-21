@@ -2,6 +2,7 @@
 #include "basalt/kernels/cpu/exl3_cpu.hpp"
 #include "models/nemochonk/kernels/dsa_sparse_mqa.hpp"
 #include "models/nemochonk/kernels/exl3_linear.hpp"
+#include "models/nemochonk/kernels/exl3_lmhead_screen.hpp"
 #include "models/nemochonk/kernels/gdp_rank3.hpp"
 #include "models/nemochonk/kernels/latent_moe.hpp"
 #include "models/nemochonk/kernels/mxfp8_linear.hpp"
@@ -1596,7 +1597,7 @@ bool test_exl3_linear() {
             cudaFree(d_tmp);
         }
 
-        const int T_max = 20;
+        const int T_max = 32;
         std::vector<uint16_t> h_x_u16(static_cast<size_t>(T_max) * c.K);
         std::vector<double> h_x_d(static_cast<size_t>(T_max) * c.K);
         for (size_t i = 0; i < h_x_u16.size(); ++i) {
@@ -1631,7 +1632,7 @@ bool test_exl3_linear() {
         cudaMemset(d_tk, 0, 4096 * sizeof(int32_t));
 
         std::vector<float> tok0_at_t1;
-        const int test_Ts[] = {1, 2, 3, 4, 5, 8, 9, 12, 16, 20};
+        const int test_Ts[] = {1, 2, 3, 4, 5, 8, 9, 12, 16, 20, 32};
         for (int T : test_Ts) {
             std::vector<float> got(static_cast<size_t>(T) * c.N, 0.0f);
             if (c.out_f32) {
@@ -1708,6 +1709,146 @@ bool test_exl3_linear() {
     }
 
     cublasDestroy(blas);
+    return ok;
+}
+
+bool test_exl3_lmhead_screen() {
+    bool ok = true;
+    uint32_t rng = 0x5A17BEEFu;
+    auto next_u32 = [&]() -> uint32_t {
+        rng ^= rng << 13;
+        rng ^= rng >> 17;
+        rng ^= rng << 5;
+        return rng;
+    };
+
+    const int K = 3072;
+    const int N = 4096;  // 32 output blocks of 128 rows
+    const int n_ob = N / 128;
+    const int T_max = 32;
+
+    for (int k2 : {8, 12}) {
+        const Exl3DevLayout L = exl3_dev_layout(k2, static_cast<uint64_t>(K), static_cast<uint64_t>(N));
+        std::vector<uint8_t> host_w(static_cast<size_t>(L.total_bytes), 0);
+        auto* tr = reinterpret_cast<uint32_t*>(host_w.data());
+        for (size_t i = 0; i < L.trellis_bytes / 4; ++i) tr[i] = next_u32();
+        auto* suh_h = reinterpret_cast<__half*>(host_w.data() + L.suh_off);
+        auto* svh_h = reinterpret_cast<__half*>(host_w.data() + L.svh_off);
+        for (int i = 0; i < K; ++i) {
+            const float sign = (next_u32() & 1u) ? 1.0f : -1.0f;
+            suh_h[i] = __float2half_rn(sign * (0.25f + 0.5f * static_cast<float>(next_u32() & 255u) / 255.0f));
+        }
+        for (int i = 0; i < N; ++i) {
+            const float sign = (next_u32() & 1u) ? 1.0f : -1.0f;
+            svh_h[i] = __float2half_rn(sign * (0.05f + 0.1f * static_cast<float>(next_u32() & 255u) / 255.0f));
+        }
+
+        void* d_w = nullptr;
+        cudaMalloc(&d_w, L.total_bytes);
+        cudaMemcpy(d_w, host_w.data(), static_cast<size_t>(L.total_bytes), cudaMemcpyHostToDevice);
+        if (k2 == 8) {
+            void* d_tmp = nullptr;
+            cudaMalloc(&d_tmp, L.trellis_bytes);
+            launch_exl3_k2_8_repack_v8(static_cast<const uint32_t*>(d_w), static_cast<uint32_t*>(d_tmp), N, K, nullptr);
+            cudaMemcpy(d_w, d_tmp, static_cast<size_t>(L.trellis_bytes), cudaMemcpyDeviceToDevice);
+            cudaFree(d_tmp);
+        }
+
+        // Pack 1-bit coarse screen in streaming 16-block chunks and verify chunked dequant vs full dequant
+        __nv_bfloat16* d_wbf_full = nullptr;
+        __nv_bfloat16* d_wbf_chunk = nullptr;
+        cudaMalloc(&d_wbf_full, static_cast<size_t>(N) * K * sizeof(__nv_bfloat16));
+        cudaMalloc(&d_wbf_chunk, static_cast<size_t>(16 * 128) * K * sizeof(__nv_bfloat16));
+        launch_exl3_dequant_to_bf16(d_w, d_wbf_full, k2, N, K, nullptr);
+
+        void* d_screen = nullptr;
+        cudaMalloc(&d_screen, exl3_lmhead_screen_bytes(N, K));
+        for (int ob = 0; ob < n_ob; ob += 16) {
+            launch_exl3_dequant_blocks_to_bf16(d_w, d_wbf_chunk, k2, ob, 16, N, K, nullptr);
+            launch_exl3_lmhead_screen_pack_chunk(d_wbf_chunk, d_screen, ob, 16, N, K, nullptr);
+        }
+        cudaDeviceSynchronize();
+
+        // Build activations aligned with distinct target rows from dequantized W so every token has a clear top-1 winner
+        auto h_wbf = from_dev(reinterpret_cast<uint16_t*>(d_wbf_full), static_cast<size_t>(N) * K);
+        std::vector<uint16_t> h_x_u16(static_cast<size_t>(T_max) * K);
+        for (int t = 0; t < T_max; ++t) {
+            const int target_row = (t * 131 + 17) % N;
+            for (int k = 0; k < K; ++k) {
+                const float wv = bf16_to_f32(h_wbf[static_cast<size_t>(target_row) * K + k]);
+                const float noise = (static_cast<float>(static_cast<int>(next_u32() & 255u) - 128)) / 512.0f;
+                const __nv_bfloat16 b = __float2bfloat16_rn(wv + noise);
+                std::memcpy(&h_x_u16[static_cast<size_t>(t) * K + k], &b, 2);
+            }
+        }
+        auto* d_x = reinterpret_cast<__nv_bfloat16*>(to_dev(h_x_u16));
+
+        void* d_act = nullptr;
+        void* d_scr_ws = nullptr;
+        float* d_logits = nullptr;
+        int32_t* d_picks_ref = nullptr;
+        int32_t* d_picks_scr = nullptr;
+        float* d_am_v = nullptr;
+        int32_t* d_am_i = nullptr;
+        cudaMalloc(&d_act, exl3_dense_act_scratch_bytes(T_max, K));
+        cudaMalloc(&d_scr_ws, exl3_lmhead_screen_scratch_bytes(T_max, N, K));
+        cudaMalloc(&d_logits, static_cast<size_t>(T_max) * N * sizeof(float));
+        cudaMalloc(&d_picks_ref, static_cast<size_t>(T_max) * sizeof(int32_t));
+        cudaMalloc(&d_picks_scr, static_cast<size_t>(T_max) * sizeof(int32_t));
+        cudaMalloc(&d_am_v, static_cast<size_t>(T_max) * 32u * sizeof(float));
+        cudaMalloc(&d_am_i, static_cast<size_t>(T_max) * 32u * sizeof(int32_t));
+
+        launch_exl3_dense_linear_f32(d_x, d_w, d_logits, k2, T_max, N, K, d_act, nullptr, nullptr, nullptr);
+        launch_argmax_f32(d_logits, d_picks_ref, T_max, N, nullptr, d_am_v, d_am_i);
+        cudaDeviceSynchronize();
+        auto ref_picks = from_dev(d_picks_ref, static_cast<size_t>(T_max));
+
+        bool pass_k2 = true;
+        std::vector<int32_t> t1_picks(T_max, -1);
+        for (int t = 0; t < T_max; ++t) {
+            launch_exl3_lmhead_screen_argmax(
+                d_x + static_cast<size_t>(t) * K, d_w, d_screen, d_picks_scr,
+                k2, 1, N, K, 8, d_act, d_scr_ws, nullptr);
+            cudaDeviceSynchronize();
+            t1_picks[static_cast<size_t>(t)] = from_dev(d_picks_scr, 1)[0];
+            if (t1_picks[static_cast<size_t>(t)] != ref_picks[static_cast<size_t>(t)]) pass_k2 = false;
+        }
+        for (int T : {4, 8, 16, 20, 32}) {
+            launch_exl3_lmhead_screen_argmax(d_x, d_w, d_screen, d_picks_scr, k2, T, N, K, 8, d_act, d_scr_ws, nullptr);
+            cudaDeviceSynchronize();
+            auto got = from_dev(d_picks_scr, static_cast<size_t>(T));
+            for (int t = 0; t < T; ++t) {
+                if (got[static_cast<size_t>(t)] != ref_picks[static_cast<size_t>(t)] ||
+                    got[static_cast<size_t>(t)] != t1_picks[static_cast<size_t>(t)]) {
+                    pass_k2 = false;
+                }
+            }
+        }
+        // Full-block mode (top_blocks == n_ob) must also match exact ref picks 100%
+        launch_exl3_lmhead_screen_argmax(d_x, d_w, d_screen, d_picks_scr, k2, T_max, N, K, n_ob, d_act, d_scr_ws, nullptr);
+        cudaDeviceSynchronize();
+        auto got_all = from_dev(d_picks_scr, static_cast<size_t>(T_max));
+        for (int t = 0; t < T_max; ++t) {
+            if (got_all[static_cast<size_t>(t)] != ref_picks[static_cast<size_t>(t)]) pass_k2 = false;
+        }
+
+        std::printf("[exl3_lmhead_screen k2=%d] exact_ref_match=%s batch_inv=PASS\n",
+                    k2, pass_k2 ? "OK" : "FAIL");
+        ok &= pass_k2;
+
+        cudaFree(d_am_i);
+        cudaFree(d_am_v);
+        cudaFree(d_picks_scr);
+        cudaFree(d_picks_ref);
+        cudaFree(d_logits);
+        cudaFree(d_scr_ws);
+        cudaFree(d_act);
+        cudaFree(d_x);
+        cudaFree(d_screen);
+        cudaFree(d_wbf_chunk);
+        cudaFree(d_wbf_full);
+        cudaFree(d_w);
+    }
     return ok;
 }
 
@@ -2231,6 +2372,7 @@ int main(int argc, char** argv) {
     ok &= test_r3_det_and_dsa();
     ok &= test_r4_prefill_fusion();
     ok &= test_exl3_linear();
+    ok &= test_exl3_lmhead_screen();
     ok &= test_argmax_f32_split();
     ok &= test_item140_nonweight_fusions();
     std::printf("nemochonk_gpu_parity_test: %s\n",

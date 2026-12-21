@@ -1274,7 +1274,7 @@ __device__ __forceinline__ void dq_bfly_h2(__half2* v, int step = 1) {
 
 __device__ void exl3_dequant_bf16_k8_stage(
     const uint32_t* __restrict__ w, const __half* __restrict__ suh, const __half* __restrict__ svh,
-    __nv_bfloat16* __restrict__ dst, int K, int kb, int nb) {
+    __nv_bfloat16* __restrict__ dst, int K, int kb, int local_nb, int global_nb) {
     extern __shared__ __half2 smh2[];
     const int t = static_cast<int>(threadIdx.x);
     const int warp = t >> 5;
@@ -1285,7 +1285,7 @@ __device__ void exl3_dequant_bf16_k8_stage(
 
     {
         const int n8 = warp;
-        const size_t band_idx = static_cast<size_t>(8 * nb + n8);
+        const size_t band_idx = static_cast<size_t>(8 * global_nb + n8);
         const uint32_t* blk_ptr = w + (band_idx * static_cast<size_t>(K / kHad) + static_cast<size_t>(kb)) * 256u + lane * 8;
         const u32x8 words = ld_v8_u32_ef(blk_ptr);
         const int prev_lane = (lane - 1) & 31;
@@ -1349,14 +1349,15 @@ __device__ void exl3_dequant_bf16_k8_stage(
         const float2 scf = __half22float2(*reinterpret_cast<const __half2*>(suh + c));
 #pragma unroll
         for (int m = 0; m < 8; ++m) {
-            const int r = nb * kHad + 8 * m + j;
+            const int r_loc = local_nb * kHad + 8 * m + j;
+            const int r_glb = global_nb * kHad + 8 * m + j;
             const float2 f0 = __half22float2(__hadd2(v[m], v[8 + m]));
             const float2 f1 = __half22float2(__hsub2(v[m], v[8 + m]));
-            const float sv0 = __half2float(__ldg(svh + r));
-            const float sv1 = __half2float(__ldg(svh + r + kDqHalf));
-            *reinterpret_cast<__nv_bfloat162*>(dst + static_cast<size_t>(r) * K + c) =
+            const float sv0 = __half2float(__ldg(svh + r_glb));
+            const float sv1 = __half2float(__ldg(svh + r_glb + kDqHalf));
+            *reinterpret_cast<__nv_bfloat162*>(dst + static_cast<size_t>(r_loc) * K + c) =
                 __floats2bfloat162_rn(f0.x * scf.x * sv0, f0.y * scf.y * sv0);
-            *reinterpret_cast<__nv_bfloat162*>(dst + static_cast<size_t>(r + kDqHalf) * K + c) =
+            *reinterpret_cast<__nv_bfloat162*>(dst + static_cast<size_t>(r_loc + kDqHalf) * K + c) =
                 __floats2bfloat162_rn(f1.x * scf.x * sv1, f1.y * scf.y * sv1);
         }
     }
@@ -1364,15 +1365,16 @@ __device__ void exl3_dequant_bf16_k8_stage(
 
 __global__ void __launch_bounds__(kDqTK8, 2) exl3_dequant_bf16_k8_kernel(
     const uint32_t* __restrict__ w, const __half* __restrict__ suh, const __half* __restrict__ svh,
-    __nv_bfloat16* __restrict__ dst, int K, int nkb) {
+    __nv_bfloat16* __restrict__ dst, int K, int nkb, int ob_offset) {
     const int idx = static_cast<int>(blockIdx.x);
-    exl3_dequant_bf16_k8_stage(w, suh, svh, dst, K, idx % nkb, idx / nkb);
+    const int local_nb = idx / nkb;
+    exl3_dequant_bf16_k8_stage(w, suh, svh, dst, K, idx % nkb, local_nb, ob_offset + local_nb);
 }
 
 template <int K2>
 __device__ void exl3_dequant_bf16_stage(
     const uint32_t* __restrict__ w, const __half* __restrict__ suh, const __half* __restrict__ svh,
-    __nv_bfloat16* __restrict__ dst, int K, int kb, int nb) {
+    __nv_bfloat16* __restrict__ dst, int K, int kb, int local_nb, int global_nb) {
     constexpr int W = 4 * K2;
     extern __shared__ float sm[];
     const int t = static_cast<int>(threadIdx.x);
@@ -1386,7 +1388,7 @@ __device__ void exl3_dequant_bf16_stage(
         const int kt = j & 7;
         const int n8 = j >> 3;
         uint32_t st[8];
-        states8_generic<K2>(w + (static_cast<size_t>(8 * nb + n8) * kt_n + 8 * kb + kt) * W, lane, st);
+        states8_generic<K2>(w + (static_cast<size_t>(8 * global_nb + n8) * kt_n + 8 * kb + kt) * W, lane, st);
         float* o = sm + (16 * n8 + (lane >> 2)) * kDqRow + 16 * kt + r0;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -1443,13 +1445,14 @@ __device__ void exl3_dequant_bf16_stage(
         const float sc = __half2float(suh[c]);
 #pragma unroll
         for (int m = 0; m < 8; ++m) {
-            const int r = nb * kHad + 8 * m + j;
+            const int r_loc = local_nb * kHad + 8 * m + j;
+            const int r_glb = global_nb * kHad + 8 * m + j;
             const float a = v[m];
             const float b = v[8 + m];
-            const float v0 = (a + b) * 0.0078125f * sc * __half2float(svh[r]);
-            const float v1 = (a - b) * 0.0078125f * sc * __half2float(svh[r + kDqHalf]);
-            dst[static_cast<size_t>(r) * K + c] = __float2bfloat16_rn(v0);
-            dst[static_cast<size_t>(r + kDqHalf) * K + c] = __float2bfloat16_rn(v1);
+            const float v0 = (a + b) * 0.0078125f * sc * __half2float(svh[r_glb]);
+            const float v1 = (a - b) * 0.0078125f * sc * __half2float(svh[r_glb + kDqHalf]);
+            dst[static_cast<size_t>(r_loc) * K + c] = __float2bfloat16_rn(v0);
+            dst[static_cast<size_t>(r_loc + kDqHalf) * K + c] = __float2bfloat16_rn(v1);
         }
     }
 }
@@ -1457,9 +1460,10 @@ __device__ void exl3_dequant_bf16_stage(
 template <int K2>
 __global__ void __launch_bounds__(kDqT) exl3_dequant_bf16_kernel(
     const uint32_t* __restrict__ w, const __half* __restrict__ suh, const __half* __restrict__ svh,
-    __nv_bfloat16* __restrict__ dst, int K, int nkb) {
+    __nv_bfloat16* __restrict__ dst, int K, int nkb, int ob_offset) {
     const int idx = static_cast<int>(blockIdx.x);
-    exl3_dequant_bf16_stage<K2>(w, suh, svh, dst, K, idx % nkb, idx / nkb);
+    const int local_nb = idx / nkb;
+    exl3_dequant_bf16_stage<K2>(w, suh, svh, dst, K, idx % nkb, local_nb, ob_offset + local_nb);
 }
 
 __device__ __forceinline__ void copy_strided_cols_stage(
@@ -1602,10 +1606,10 @@ void launch_exl3_dense_impl(
         T, N, K, ld_y, k_splits, ticket_stride, clamp_relu2_scale,
     };
 
-    // Single-kernel DRAM-overlapped fused prep + Blackwell PDL for K2=8 decode/verify.
-    // For T>8 on wide-N matrices (n_ob > 64), unfused prep avoids redundant per-CTA FWHT work while keeping PDL.
+    // Single-kernel DRAM-overlapped fused prep + Blackwell PDL for K2=8 decode/verify (T<=16).
+    // For T>16 (e.g. c=16 MTP-3 verify T=32), use single-weight-read 32-token kernel to eliminate gz=2 double reads.
     if constexpr (!OUT_F32) {
-        if (k2 == 8 && T <= 32 && n_ob <= 256 && (T <= 8 || n_ob <= 64)) {
+        if (k2 == 8 && T <= 16 && n_ob <= 256 && (T <= 8 || n_ob <= 64)) {
             if (T == 1) {
                 const dim3 grid(static_cast<unsigned>(n_ob), static_cast<unsigned>(k_splits));
                 launch_pdl_fast(exl3_dense_gemm_fused_k8_kernel, grid, dim3(256), s, args);
@@ -1690,30 +1694,36 @@ void launch_exl3_dense_linear_f32(
         act_scratch, splitk_scratch, tickets_scratch, stream);
 }
 
-void launch_exl3_dequant_to_bf16(const void* w_dev, __nv_bfloat16* w_bf16, int k2, int N, int K, cudaStream_t stream) {
-    if (N <= 0 || K <= 0) return;
+void launch_exl3_dequant_blocks_to_bf16(
+    const void* w_dev, __nv_bfloat16* w_bf16_chunk, int k2,
+    int ob_offset, int n_ob_chunk, int N, int K, cudaStream_t stream) {
+    if (n_ob_chunk <= 0 || N <= 0 || K <= 0) return;
     const Exl3DevLayout L = exl3_dev_layout(k2, static_cast<uint64_t>(K), static_cast<uint64_t>(N));
     const uint8_t* base = static_cast<const uint8_t*>(w_dev);
     const uint32_t* trellis = reinterpret_cast<const uint32_t*>(base);
     const __half* suh = reinterpret_cast<const __half*>(base + L.suh_off);
     const __half* svh = reinterpret_cast<const __half*>(base + L.svh_off);
     const int nkb = K / kHad;
-    const int blocks = nkb * (N / kHad);
+    const int blocks = nkb * n_ob_chunk;
     switch (k2) {
         case 8:
             set_dq_k8_smem();
             exl3_dequant_bf16_k8_kernel<<<static_cast<unsigned>(blocks), kDqTK8, kDqSmemH2, stream>>>(
-                trellis, suh, svh, w_bf16, K, nkb);
+                trellis, suh, svh, w_bf16_chunk, K, nkb, ob_offset);
             break;
         case 12:
             set_dq_smem<12>();
             exl3_dequant_bf16_kernel<12><<<static_cast<unsigned>(blocks), kDqT, kDqSmem, stream>>>(
-                trellis, suh, svh, w_bf16, K, nkb);
+                trellis, suh, svh, w_bf16_chunk, K, nkb, ob_offset);
             break;
         default:
             basalt::log::error("nemochonk", "exl3_dequant_to_bf16: unsupported bitrate k2=%d", k2);
             std::exit(1);
     }
+}
+
+void launch_exl3_dequant_to_bf16(const void* w_dev, __nv_bfloat16* w_bf16, int k2, int N, int K, cudaStream_t stream) {
+    launch_exl3_dequant_blocks_to_bf16(w_dev, w_bf16, k2, 0, N / kHad, N, K, stream);
 }
 
 void launch_copy_strided_cols_bf16(

@@ -18,6 +18,7 @@ add_library(nemochonk_kernels STATIC
     src/models/nemochonk/kernels/latent_moe.cu
     src/models/nemochonk/kernels/mxfp8_linear.cu
     src/models/nemochonk/kernels/exl3_linear.cu
+    src/models/nemochonk/kernels/exl3_lmhead_screen.cu
     src/models/nemochonk/kernels/nemochonk_ops.cu
 )
 target_include_directories(nemochonk_kernels
