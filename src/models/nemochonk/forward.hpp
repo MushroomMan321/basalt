@@ -97,7 +97,7 @@ public:
                               std::vector<int32_t>* out_ids, std::vector<float>* out_conf);
 
     /// Expose all 32 GDP SSM + 32 GDP conv1d device buffers for `--prefix-cache` checkpoints.
-    void fill_running_state(core::RunningState& s) const;
+    model::Result fill_running_state(core::RunningState& s) const;
 
     size_t kv_bytes() const { return kv_bytes_; }
     size_t gdp_state_bytes() const { return gdp_state_bytes_; }
@@ -287,6 +287,9 @@ private:
     __nv_bfloat16* window_final_h_ = nullptr; // [kMaxWindowTokens, D]
     __nv_bfloat16* last_trunk_h_ = nullptr;   // [1, D]
     int64_t g_n_embd_ = 0;
+    /// Waits for the lead session's stream when this session's last window ran in another session's batch: the commit's
+    /// GDP rollback, last_trunk_h_ copy and MTP KV writes are on that stream, not on stream_.  False on a device error.
+    bool sync_lead_stream() const;
 
     // GDP scratch
     __nv_bfloat16* gdp_in_buf_ = nullptr;     // [kPrefillChunk, 18528] fused [q|k|v|z|decay|beta]

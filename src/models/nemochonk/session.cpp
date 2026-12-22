@@ -70,7 +70,7 @@ model::Result NemoChonkSession::running_state(int64_t pos, bool save, core::Runn
         return {model::Status::Refused, "nemochonk: checkpoint position out of bounds"};
     }
     if (fwd_) {
-        fwd_->fill_running_state(s);
+        return fwd_->fill_running_state(s);
     } else {
         s = core::RunningState{};
     }
@@ -107,6 +107,7 @@ model::Result NemoChonkSession::save_cells(std::vector<core::ConversationKv>& kv
 // The engine then restores the running state (running_state at `positions`, then running_restored), so the session's
 // position moves to `positions` first: running_state refuses a position past it.
 model::Result NemoChonkSession::restore_cells(const std::vector<core::ConversationKv>& kv, int64_t positions) {
+    if (!model_.config().prefix_cache) return {model::Status::NotImplemented, "nemochonk: --prefix-cache is disabled"};
     if (!fwd_) return {model::Status::Error, "nemochonk: session device state not initialized"};
     std::string e;
     if (!fwd_->restore_cells(kv, positions, e)) return {model::Status::Error, e};
